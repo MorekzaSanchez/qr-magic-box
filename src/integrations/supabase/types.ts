@@ -7,20 +7,71 @@ export type Json =
   | Json[]
 
 export type Database = {
-  // Allows to automatically instantiate createClient with right options
-  // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
     PostgrestVersion: "17.1"
   }
   public: {
     Tables: {
-      [_ in never]: never
+      hosted_files: {
+        Row: {
+          id: string
+          user_id: string
+          title: string
+          description: string
+          original_filename: string
+          storage_path: string
+          mime_type: string
+          file_extension: string
+          file_size: number
+          visibility: string
+          version: number
+          metadata: Json
+          created_at: string
+          updated_at: string
+        }
+        Insert: {
+          id?: string
+          user_id: string
+          title: string
+          description?: string
+          original_filename: string
+          storage_path: string
+          mime_type: string
+          file_extension: string
+          file_size: number
+          visibility?: string
+          version?: number
+          metadata?: Json
+          created_at?: string
+          updated_at?: string
+        }
+        Update: {
+          id?: string
+          user_id?: string
+          title?: string
+          description?: string
+          original_filename?: string
+          storage_path?: string
+          mime_type?: string
+          file_extension?: string
+          file_size?: number
+          visibility?: string
+          version?: number
+          metadata?: Json
+          created_at?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
     }
     Views: {
       [_ in never]: never
     }
     Functions: {
-      [_ in never]: never
+      current_actor_uid: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
     }
     Enums: {
       [_ in never]: never

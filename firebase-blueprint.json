@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "HostedFile": {
+      "title": "HostedFile",
+      "description": "Metadata and storage reference for a design uploaded and hosted on QR Forge.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "UUID identifier matching the /file/:id route.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the file owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the hosted design.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional notes displayed on the hosted viewer.",
+          "maxLength": 1000
+        },
+        "originalFilename": {
+          "type": "string",
+          "description": "Original sanitized filename uploaded by the user.",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "storagePath": {
+          "type": "string",
+          "description": "Versioned private storage object path.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "Validated MIME type of the hosted file.",
+          "enum": [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+            "image/svg+xml",
+            "application/pdf"
+          ]
+        },
+        "fileExtension": {
+          "type": "string",
+          "description": "Validated lowercase file extension.",
+          "enum": ["png", "jpg", "jpeg", "webp", "gif", "svg", "pdf"]
+        },
+        "fileSize": {
+          "type": "integer",
+          "description": "File size in bytes (1 byte to 50 MB)."
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Access visibility setting.",
+          "enum": ["public", "private"]
+        },
+        "version": {
+          "type": "integer",
+          "description": "Monotonically increasing replacement version."
+        },
+        "hostedUrl": {
+          "type": "string",
+          "description": "Permanent public viewer URL (/file/:id).",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "metadata": {
+          "type": "object",
+          "description": "Structured Firebase/Cloud metadata (firebaseProjectId, firestoreDatabaseId, sha256, source)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "title",
+        "description",
+        "originalFilename",
+        "storagePath",
+        "mimeType",
+        "fileExtension",
+        "fileSize",
+        "visibility",
+        "version",
+        "hostedUrl",
+        "metadata",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HostedFileEvent": {
+      "title": "HostedFileEvent",
+      "description": "Analytics event recorded when a hosted design is viewed, downloaded, or opened via QR.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["view", "download", "qr_scan"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["fileId", "ownerId", "eventType", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/hosted_files/{fileId}": {
+      "schema": {
+        "$ref": "#/entities/HostedFile"
+      },
+      "description": "Owner-scoped hosted design records readable publicly only when visibility is public."
+    },
+    "/hosted_file_events/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/HostedFileEvent"
+      },
+      "description": "Analytics events linked to an existing hosted_files document."
+    }
+  }
+}

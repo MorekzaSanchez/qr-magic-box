@@ -11,8 +11,17 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "@/hooks/use-toast";
-import { Download, QrCode, Sparkles, Layers, Loader2, ScanLine, Upload, Copy, ExternalLink, X, Camera, ImageIcon } from "lucide-react";
+import { Download, QrCode, Sparkles, Layers, Loader2, ScanLine, Upload, Copy, ExternalLink, X, Camera, ImageIcon, CloudUpload, LogIn, LogOut } from "lucide-react";
 import jsQR from "jsqr";
+import { useAuth } from "@/contexts/AuthContext";
+import { FileHostingWorkspace } from "@/components/hosting/FileHostingWorkspace";
+import {
+  renderQrToCanvas,
+  renderQrToSvgString,
+  type QrEyeStyle,
+  type QrModuleStyle,
+  type QrRenderConfig,
+} from "@/lib/qrEngine";
 
 type BulkFormat = "png" | "png-transparent" | "jpeg" | "svg" | "pdf";
 
@@ -24,12 +33,16 @@ const slugify = (s: string, i: number) => {
 type ECLevel = "L" | "M" | "Q" | "H";
 
 const Index = () => {
+  const { user, signInWithGoogle, signOut } = useAuth();
+  const [activeTab, setActiveTab] = useState<"single" | "bulk" | "scan" | "hosting">("single");
   const [text, setText] = useState("https://lovable.dev");
   const [size, setSize] = useState(512);
   const [margin, setMargin] = useState(2);
   const [fgColor, setFgColor] = useState("#0afba1");
   const [bgColor, setBgColor] = useState("#0f1419");
   const [ecLevel, setEcLevel] = useState<ECLevel>("H");
+  const [moduleStyle, setModuleStyle] = useState<QrModuleStyle>("square");
+  const [eyeStyle, setEyeStyle] = useState<QrEyeStyle>("square");
   const [svgString, setSvgString] = useState("");
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -462,21 +475,63 @@ const Index = () => {
     [effectiveEc, margin, size, fgColor, bgColor],
   );
 
+  const qrConfig: QrRenderConfig = useMemo(
+    () => ({
+      size,
+      margin,
+      fgColor,
+      bgColor,
+      ecLevel: effectiveEc,
+      moduleStyle,
+      eyeStyle,
+      logoDataUrl,
+      logoSize,
+      logoPadding,
+      logoShape,
+      logoBgMode,
+      logoBgColor,
+    }),
+    [
+      size,
+      margin,
+      fgColor,
+      bgColor,
+      effectiveEc,
+      moduleStyle,
+      eyeStyle,
+      logoDataUrl,
+      logoSize,
+      logoPadding,
+      logoShape,
+      logoBgMode,
+      logoBgColor,
+    ],
+  );
+
+  const handleCustomizeHostedQr = (hostedUrl: string) => {
+    setText(hostedUrl);
+    setActiveTab("single");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    toast({
+      title: "Loaded into QR Customizer",
+      description: "Customize colors, patterns, logo, and export formats below.",
+    });
+  };
+
   useEffect(() => {
     if (!text.trim()) return;
     (async () => {
       if (canvasRef.current) {
         try {
-          await QRCode.toCanvas(canvasRef.current, text, opts);
-          await drawLogoOnCanvas(canvasRef.current, false);
+          await renderQrToCanvas(canvasRef.current, text, qrConfig, false);
         } catch { /* noop */ }
       }
       try {
-        const s = await QRCode.toString(text, { ...opts, type: "svg" });
+        const s = await renderQrToSvgString(text, qrConfig);
         setSvgString(s);
       } catch { /* noop */ }
     })();
-  }, [text, opts, logoDataUrl, logoSize, logoPadding, logoShape, logoBgMode, logoBgColor, bgColor]);
+  }, [text, qrConfig]);
 
   // Live bulk preview (first value) — supports multiple formats simultaneously for comparison
   const FORMAT_LABEL: Record<BulkFormat, string> = {
@@ -557,19 +612,14 @@ const Index = () => {
   const downloadPNG = async (transparent: boolean) => {
     if (!text.trim()) return;
     const canvas = document.createElement("canvas");
-    await QRCode.toCanvas(canvas, text, {
-      ...opts,
-      color: { dark: fgColor, light: transparent ? "#0000" : bgColor },
-    });
-    await drawLogoOnCanvas(canvas, transparent);
+    await renderQrToCanvas(canvas, text, qrConfig, transparent);
     canvas.toBlob((b) => b && downloadBlob(b, transparent ? "qrcode-transparent.png" : "qrcode.png"), "image/png");
   };
 
   const downloadJPEG = async () => {
     if (!text.trim()) return;
     const canvas = document.createElement("canvas");
-    await QRCode.toCanvas(canvas, text, opts);
-    await drawLogoOnCanvas(canvas, false);
+    await renderQrToCanvas(canvas, text, qrConfig, false);
     canvas.toBlob((b) => b && downloadBlob(b, "qrcode.jpg"), "image/jpeg", 0.95);
   };
 
@@ -581,8 +631,7 @@ const Index = () => {
   const downloadPDF = async () => {
     if (!text.trim()) return;
     const canvas = document.createElement("canvas");
-    await QRCode.toCanvas(canvas, text, { ...opts, width: 1024 });
-    await drawLogoOnCanvas(canvas, false);
+    await renderQrToCanvas(canvas, text, { ...qrConfig, size: 1024 }, false);
     const dataUrl = canvas.toDataURL("image/png");
     const pdf = new jsPDF({ unit: "pt", format: "a4" });
     const pageW = pdf.internal.pageSize.getWidth();
@@ -678,8 +727,23 @@ const Index = () => {
   };
 
   return (
-    <main className="min-h-screen px-4 py-10 md:py-16">
+    <main className="min-h-screen px-4 py-8 md:py-14">
       <div className="mx-auto max-w-6xl">
+        <div className="mb-6 flex items-center justify-end">
+          {user ? (
+            <div className="flex items-center gap-3 text-xs text-muted-foreground">
+              <span className="truncate max-w-[200px]">{user.email}</span>
+              <Button variant="ghost" size="sm" onClick={signOut} className="h-8 gap-1.5 text-xs">
+                <LogOut className="h-3.5 w-3.5" /> Sign out
+              </Button>
+            </div>
+          ) : (
+            <Button variant="outline" size="sm" onClick={signInWithGoogle} className="h-8 gap-1.5 text-xs">
+              <LogIn className="h-3.5 w-3.5" /> Sign in
+            </Button>
+          )}
+        </div>
+
         <header className="mb-12 text-center">
           <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-border bg-card/50 px-4 py-1.5 text-xs text-muted-foreground backdrop-blur">
             <Sparkles className="h-3.5 w-3.5 text-primary" />
@@ -689,15 +753,16 @@ const Index = () => {
             QR Forge
           </h1>
           <p className="mx-auto mt-4 max-w-xl text-muted-foreground">
-            Craft beautiful QR codes and export them as PNG, transparent PNG, JPEG, SVG, or PDF.
+            Craft beautiful QR codes, host image &amp; PDF designs, and export in PNG, JPEG, SVG, or PDF.
           </p>
         </header>
 
-        <Tabs defaultValue="single" className="mb-6">
-          <TabsList className="mx-auto grid w-full max-w-md grid-cols-3">
-            <TabsTrigger value="single" className="gap-2"><QrCode className="h-3.5 w-3.5" /> Single</TabsTrigger>
-            <TabsTrigger value="bulk" className="gap-2"><Layers className="h-3.5 w-3.5" /> Bulk</TabsTrigger>
-            <TabsTrigger value="scan" className="gap-2"><ScanLine className="h-3.5 w-3.5" /> Scan</TabsTrigger>
+        <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as typeof activeTab)} className="mb-6">
+          <TabsList className="mx-auto grid w-full max-w-xl grid-cols-2 gap-1 h-auto sm:h-10 sm:grid-cols-4 sm:gap-0">
+            <TabsTrigger value="single" className="gap-2 whitespace-nowrap"><QrCode className="h-3.5 w-3.5" /> Single</TabsTrigger>
+            <TabsTrigger value="bulk" className="gap-2 whitespace-nowrap"><Layers className="h-3.5 w-3.5" /> Bulk</TabsTrigger>
+            <TabsTrigger value="scan" className="gap-2 whitespace-nowrap"><ScanLine className="h-3.5 w-3.5" /> Scan</TabsTrigger>
+            <TabsTrigger value="hosting" className="gap-2 whitespace-nowrap"><CloudUpload className="h-3.5 w-3.5" /> File Hosting</TabsTrigger>
           </TabsList>
           <TabsContent value="single" className="mt-6">
         <div className="grid gap-6 lg:grid-cols-[1fr_1.1fr]">
@@ -776,6 +841,35 @@ const Index = () => {
                 {logoDataUrl && (
                   <p className="text-[11px] text-muted-foreground">Locked to High (max recovery) while a logo is applied.</p>
                 )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label>QR pattern</Label>
+                  <Select value={moduleStyle} onValueChange={(v) => setModuleStyle(v as QrModuleStyle)}>
+                    <SelectTrigger className="h-10">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="square">Classic squares</SelectItem>
+                      <SelectItem value="rounded">Rounded modules</SelectItem>
+                      <SelectItem value="dots">Circular dots</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-2">
+                  <Label>Eye pattern</Label>
+                  <Select value={eyeStyle} onValueChange={(v) => setEyeStyle(v as QrEyeStyle)}>
+                    <SelectTrigger className="h-10">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="square">Classic square</SelectItem>
+                      <SelectItem value="rounded">Rounded frame</SelectItem>
+                      <SelectItem value="circle">Circular ring</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
 
               <div className="space-y-3 rounded-lg border border-border/60 bg-background/30 p-4">
@@ -1335,11 +1429,15 @@ const Index = () => {
               </div>
             </Card>
           </TabsContent>
+
+          <TabsContent value="hosting" className="mt-6">
+            <FileHostingWorkspace qrConfig={qrConfig} onCustomizeQr={handleCustomizeHostedQr} />
+          </TabsContent>
         </Tabs>
 
         <footer className="mt-12 flex items-center justify-center gap-2 text-xs text-muted-foreground">
           <QrCode className="h-3.5 w-3.5" />
-          Generated entirely in your browser. Nothing is uploaded.
+          QR generation runs locally; hosted designs are stored privately in the cloud.
         </footer>
       </div>
     </main>

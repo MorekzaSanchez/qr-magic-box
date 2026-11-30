@@ -1,0 +1,174 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidMetadata(meta) {
+      return meta is map
+        && meta.keys().hasAll(['firebaseProjectId', 'firestoreDatabaseId', 'sha256', 'source'])
+        && meta.keys().hasOnly(['firebaseProjectId', 'firestoreDatabaseId', 'sha256', 'source'])
+        && meta.firebaseProjectId is string && meta.firebaseProjectId.size() >= 1 && meta.firebaseProjectId.size() <= 128
+        && meta.firestoreDatabaseId is string && meta.firestoreDatabaseId.size() >= 1 && meta.firestoreDatabaseId.size() <= 128
+        && meta.sha256 is string && meta.sha256.size() >= 1 && meta.sha256.size() <= 128
+        && meta.source is string && meta.source.size() >= 1 && meta.source.size() <= 64;
+    }
+
+    function isValidHostedFile(data) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'title',
+          'description',
+          'originalFilename',
+          'storagePath',
+          'mimeType',
+          'fileExtension',
+          'fileSize',
+          'visibility',
+          'version',
+          'hostedUrl',
+          'metadata',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'title',
+          'description',
+          'originalFilename',
+          'storagePath',
+          'mimeType',
+          'fileExtension',
+          'fileSize',
+          'visibility',
+          'version',
+          'hostedUrl',
+          'metadata',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.description is string && data.description.size() <= 1000
+        && data.originalFilename is string && data.originalFilename.size() >= 1 && data.originalFilename.size() <= 255
+        && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 500
+        && data.mimeType is string && data.mimeType in [
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/svg+xml',
+          'application/pdf'
+        ]
+        && data.fileExtension is string && data.fileExtension in ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'pdf']
+        && data.fileSize is int && data.fileSize > 0 && data.fileSize <= 52428800
+        && data.visibility is string && data.visibility in ['public', 'private']
+        && data.version is int && data.version >= 1 && data.version <= 100000
+        && data.hostedUrl is string && data.hostedUrl.size() >= 1 && data.hostedUrl.size() <= 500
+        && isValidMetadata(data.metadata)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHostedFileEvent(data) {
+      return data.keys().hasAll(['fileId', 'ownerId', 'eventType', 'createdAt'])
+        && data.keys().hasOnly(['fileId', 'ownerId', 'eventType', 'createdAt'])
+        && isValidId(data.fileId)
+        && isValidId(data.ownerId)
+        && data.eventType is string && data.eventType in ['view', 'download', 'qr_scan']
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    match /hosted_files/{fileId} {
+      allow get: if isValidId(fileId)
+        && (existing().visibility == 'public' || (isSignedIn() && existing().userId == request.auth.uid));
+
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(fileId)
+        && isValidHostedFile(incoming())
+        && incoming().id == fileId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(fileId)
+        && isValidHostedFile(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit metadata
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'visibility', 'updatedAt'])
+          ||
+          // Action: Dynamic file replacement
+          (
+            incoming().version == existing().version + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'originalFilename',
+              'storagePath',
+              'mimeType',
+              'fileExtension',
+              'fileSize',
+              'version',
+              'metadata',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(fileId)
+        && existing().userId == request.auth.uid;
+    }
+
+    match /hosted_file_events/{eventId} {
+      allow get, list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isValidId(eventId)
+        && isValidHostedFileEvent(incoming())
+        && exists(/databases/$(database)/documents/hosted_files/$(incoming().fileId))
+        && incoming().ownerId == get(/databases/$(database)/documents/hosted_files/$(incoming().fileId)).data.userId
+        && (
+          get(/databases/$(database)/documents/hosted_files/$(incoming().fileId)).data.visibility == 'public'
+          || (
+            isSignedIn()
+            && get(/databases/$(database)/documents/hosted_files/$(incoming().fileId)).data.userId == request.auth.uid
+          )
+        );
+
+      allow update, delete: if false;
+    }
+  }
+}
