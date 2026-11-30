@@ -1,0 +1,1 @@
+- Keep the existing QR engine authoritative; store hosted files in private Cloud Storage and serve them through stable `/file/:id` routes backed by owner-scoped metadata policies, so printed QR destinations remain stable without exposing private objects.
