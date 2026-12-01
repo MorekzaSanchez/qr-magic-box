@@ -4,19 +4,37 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import type { HostedFileRow, UserRow } from "../db/schema.ts";
 import type {
+  CreateFileAttachmentInput,
   CreateFileInput,
   FileEventType,
   FileFilter,
   FileSort,
   FileVisibility,
+  HostedFileAttachmentRecord,
+  HostedFileWithItems,
 } from "../db/files.ts";
 import { isValidUuid } from "../lib/fileValidation.ts";
+
+export const MAX_ITEMS_PER_HOST = 25;
 
 interface StoredBlobMeta {
   fileId: string;
   blobFilename: string;
   sha256: string;
   updatedAt: string;
+}
+
+interface StoredFileItem {
+  itemId: string;
+  originalFilename: string;
+  storagePath: string;
+  mimeType: string;
+  fileExtension: string;
+  fileSize: number;
+  sha256: string;
+  blobFilename: string;
+  order: number;
+  createdAt: string;
 }
 
 interface StoredEvent {
@@ -53,6 +71,7 @@ interface StoredFile {
   viewCount: number;
   downloadCount: number;
   qrScanCount: number;
+  items?: StoredFileItem[];
   createdAt: string;
   updatedAt: string;
 }
@@ -128,6 +147,30 @@ function resolveBlobPath(blobFilename: string): string {
   return fullPath;
 }
 
+function normalizeStoredItems(
+  f: StoredFile,
+  blobs: Record<string, StoredBlobMeta>,
+): StoredFileItem[] {
+  if (Array.isArray(f.items) && f.items.length > 0) {
+    return [...f.items].sort((a, b) => a.order - b.order);
+  }
+  const legacyBlob = blobs[f.id];
+  return [
+    {
+      itemId: f.id,
+      originalFilename: f.originalFilename,
+      storagePath: f.storagePath,
+      mimeType: f.mimeType,
+      fileExtension: f.fileExtension,
+      fileSize: Number(f.fileSize),
+      sha256: legacyBlob?.sha256 ?? "",
+      blobFilename: legacyBlob?.blobFilename ?? `${f.id}-v${f.version}.bin`,
+      order: 0,
+      createdAt: f.createdAt,
+    },
+  ];
+}
+
 function toUserRow(u: StoredUser): UserRow {
   return {
     id: u.id,
@@ -140,8 +183,23 @@ function toUserRow(u: StoredUser): UserRow {
   };
 }
 
-function toHostedFileRow(f: StoredFile): HostedFileRow {
-  return {
+function toHostedFileRow(
+  f: StoredFile,
+  blobs: Record<string, StoredBlobMeta>,
+): HostedFileWithItems {
+  const items: HostedFileAttachmentRecord[] = normalizeStoredItems(f, blobs).map((item) => ({
+    itemId: item.itemId,
+    originalFilename: item.originalFilename,
+    storagePath: item.storagePath,
+    mimeType: item.mimeType,
+    fileExtension: item.fileExtension,
+    fileSize: Number(item.fileSize),
+    sha256: item.sha256,
+    order: item.order,
+    createdAt: new Date(item.createdAt),
+  }));
+
+  const row: HostedFileRow = {
     id: f.id,
     userId: f.userId,
     title: f.title,
@@ -150,7 +208,7 @@ function toHostedFileRow(f: StoredFile): HostedFileRow {
     storagePath: f.storagePath,
     mimeType: f.mimeType,
     fileExtension: f.fileExtension,
-    fileSize: f.fileSize,
+    fileSize: Number(f.fileSize),
     visibility: f.visibility,
     version: f.version,
     viewCount: f.viewCount,
@@ -158,6 +216,11 @@ function toHostedFileRow(f: StoredFile): HostedFileRow {
     qrScanCount: f.qrScanCount,
     createdAt: new Date(f.createdAt),
     updatedAt: new Date(f.updatedAt),
+  };
+
+  return {
+    ...row,
+    items,
   };
 }
 
@@ -216,35 +279,77 @@ export async function updateUserUploadLimitLocal(
   });
 }
 
-export async function createHostedFileLocal(input: CreateFileInput): Promise<HostedFileRow> {
+export async function createHostedFileLocal(
+  input: CreateFileInput,
+): Promise<HostedFileWithItems> {
   return withLock(async () => {
     const store = await readStore();
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    const storagePath = `hosted/${input.userId}/${id}/v1-${input.originalFilename}`;
-    const blobFilename = `${id}-v1.bin`;
-    const blobPath = resolveBlobPath(blobFilename);
+
+    const attachments: CreateFileAttachmentInput[] =
+      input.attachments && input.attachments.length > 0
+        ? input.attachments
+        : [
+            {
+              originalFilename: input.originalFilename,
+              mimeType: input.mimeType,
+              fileExtension: input.fileExtension,
+              fileSize: input.fileSize,
+              buffer: input.buffer,
+              sha256: input.sha256,
+            },
+          ];
+
+    if (attachments.length > MAX_ITEMS_PER_HOST) {
+      throw new Error(`Maximum ${MAX_ITEMS_PER_HOST} files allowed per File Host.`);
+    }
 
     await ensureDirs();
-    const tmpBlobPath = `${blobPath}.${crypto.randomUUID()}.tmp`;
-    await fsp.writeFile(tmpBlobPath, input.buffer);
-    await fsp.rename(tmpBlobPath, blobPath);
+
+    const storedItems: StoredFileItem[] = [];
+    for (let i = 0; i < attachments.length; i++) {
+      const att = attachments[i];
+      const itemId = crypto.randomUUID();
+      const blobFilename = `${id}-${itemId}-v1.bin`;
+      const blobPath = resolveBlobPath(blobFilename);
+      const tmpBlobPath = `${blobPath}.${crypto.randomUUID()}.tmp`;
+      await fsp.writeFile(tmpBlobPath, att.buffer);
+      await fsp.rename(tmpBlobPath, blobPath);
+
+      storedItems.push({
+        itemId,
+        originalFilename: att.originalFilename,
+        storagePath: `hosted/${input.userId}/${id}/${itemId}/v1-${att.originalFilename}`,
+        mimeType: att.mimeType,
+        fileExtension: att.fileExtension,
+        fileSize: att.fileSize,
+        sha256: att.sha256,
+        blobFilename,
+        order: i,
+        createdAt: now,
+      });
+    }
+
+    const primary = storedItems[0];
+    const totalSize = storedItems.reduce((sum, item) => sum + Number(item.fileSize), 0);
 
     const file: StoredFile = {
       id,
       userId: input.userId,
       title: input.title,
       description: input.description,
-      originalFilename: input.originalFilename,
-      storagePath,
-      mimeType: input.mimeType,
-      fileExtension: input.fileExtension,
-      fileSize: input.fileSize,
+      originalFilename: primary.originalFilename,
+      storagePath: primary.storagePath,
+      mimeType: primary.mimeType,
+      fileExtension: primary.fileExtension,
+      fileSize: totalSize,
       visibility: input.visibility,
       version: 1,
       viewCount: 0,
       downloadCount: 0,
       qrScanCount: 0,
+      items: storedItems,
       createdAt: now,
       updatedAt: now,
     };
@@ -252,12 +357,132 @@ export async function createHostedFileLocal(input: CreateFileInput): Promise<Hos
     store.files[id] = file;
     store.blobs[id] = {
       fileId: id,
-      blobFilename,
-      sha256: input.sha256,
+      blobFilename: primary.blobFilename,
+      sha256: primary.sha256,
       updatedAt: now,
     };
     await writeStoreAtomic(store);
-    return toHostedFileRow(file);
+    return toHostedFileRow(file, store.blobs);
+  });
+}
+
+export async function addItemsToHostedFileLocal(params: {
+  id: string;
+  userId: string;
+  attachments: CreateFileAttachmentInput[];
+}): Promise<HostedFileWithItems | null> {
+  if (!isValidUuid(params.id)) return null;
+  return withLock(async () => {
+    const store = await readStore();
+    const existing = store.files[params.id];
+    if (!existing || existing.userId !== params.userId) return null;
+
+    const currentItems = normalizeStoredItems(existing, store.blobs);
+    if (currentItems.length + params.attachments.length > MAX_ITEMS_PER_HOST) {
+      throw new Error(`A single File Host supports up to ${MAX_ITEMS_PER_HOST} files.`);
+    }
+
+    const nextVersion = existing.version + 1;
+    const now = new Date().toISOString();
+    await ensureDirs();
+
+    const appended: StoredFileItem[] = [];
+    for (let i = 0; i < params.attachments.length; i++) {
+      const att = params.attachments[i];
+      const itemId = crypto.randomUUID();
+      const blobFilename = `${params.id}-${itemId}-v${nextVersion}.bin`;
+      const blobPath = resolveBlobPath(blobFilename);
+      const tmpBlobPath = `${blobPath}.${crypto.randomUUID()}.tmp`;
+      await fsp.writeFile(tmpBlobPath, att.buffer);
+      await fsp.rename(tmpBlobPath, blobPath);
+
+      appended.push({
+        itemId,
+        originalFilename: att.originalFilename,
+        storagePath: `hosted/${params.userId}/${params.id}/${itemId}/v${nextVersion}-${att.originalFilename}`,
+        mimeType: att.mimeType,
+        fileExtension: att.fileExtension,
+        fileSize: att.fileSize,
+        sha256: att.sha256,
+        blobFilename,
+        order: currentItems.length + i,
+        createdAt: now,
+      });
+    }
+
+    const nextItems = [...currentItems, ...appended];
+    const primary = nextItems[0];
+
+    existing.items = nextItems;
+    existing.originalFilename = primary.originalFilename;
+    existing.storagePath = primary.storagePath;
+    existing.mimeType = primary.mimeType;
+    existing.fileExtension = primary.fileExtension;
+    existing.fileSize = nextItems.reduce((sum, item) => sum + Number(item.fileSize), 0);
+    existing.version = nextVersion;
+    existing.updatedAt = now;
+
+    store.blobs[params.id] = {
+      fileId: params.id,
+      blobFilename: primary.blobFilename,
+      sha256: primary.sha256,
+      updatedAt: now,
+    };
+
+    await writeStoreAtomic(store);
+    return toHostedFileRow(existing, store.blobs);
+  });
+}
+
+export async function removeItemFromHostedFileLocal(params: {
+  id: string;
+  itemId: string;
+  userId: string;
+}): Promise<HostedFileWithItems | null> {
+  if (!isValidUuid(params.id) || !isValidUuid(params.itemId)) return null;
+  return withLock(async () => {
+    const store = await readStore();
+    const existing = store.files[params.id];
+    if (!existing || existing.userId !== params.userId) return null;
+
+    const currentItems = normalizeStoredItems(existing, store.blobs);
+    const target = currentItems.find((item) => item.itemId === params.itemId);
+    if (!target) return null;
+    if (currentItems.length <= 1) {
+      throw new Error("Cannot remove the last remaining file. Delete the host instead.");
+    }
+
+    const remaining = currentItems
+      .filter((item) => item.itemId !== params.itemId)
+      .map((item, idx) => ({ ...item, order: idx }));
+
+    const primary = remaining[0];
+    const nextVersion = existing.version + 1;
+    const now = new Date().toISOString();
+
+    existing.items = remaining;
+    existing.originalFilename = primary.originalFilename;
+    existing.storagePath = primary.storagePath;
+    existing.mimeType = primary.mimeType;
+    existing.fileExtension = primary.fileExtension;
+    existing.fileSize = remaining.reduce((sum, item) => sum + Number(item.fileSize), 0);
+    existing.version = nextVersion;
+    existing.updatedAt = now;
+
+    store.blobs[params.id] = {
+      fileId: params.id,
+      blobFilename: primary.blobFilename,
+      sha256: primary.sha256,
+      updatedAt: now,
+    };
+
+    await writeStoreAtomic(store);
+
+    if (target.blobFilename && target.blobFilename !== primary.blobFilename) {
+      await fsp.unlink(resolveBlobPath(target.blobFilename)).catch(() => {});
+    }
+
+    return toHostedFileRow(existing, store.blobs);
   });
 }
 
@@ -278,19 +503,28 @@ export async function listUserHostedFilesLocal(params: {
   let matched = Object.values(store.files).filter((f) => f.userId === params.userId);
 
   if (search) {
-    matched = matched.filter(
-      (f) =>
+    matched = matched.filter((f) => {
+      const items = normalizeStoredItems(f, store.blobs);
+      return (
         f.title.toLowerCase().includes(search) ||
-        f.originalFilename.toLowerCase().includes(search),
-    );
+        f.originalFilename.toLowerCase().includes(search) ||
+        items.some((item) => item.originalFilename.toLowerCase().includes(search))
+      );
+    });
   }
 
   switch (params.filter) {
     case "images":
-      matched = matched.filter((f) => f.mimeType.toLowerCase().startsWith("image/"));
+      matched = matched.filter((f) =>
+        normalizeStoredItems(f, store.blobs).some((item) =>
+          item.mimeType.toLowerCase().startsWith("image/"),
+        ),
+      );
       break;
     case "pdfs":
-      matched = matched.filter((f) => f.mimeType === "application/pdf");
+      matched = matched.filter((f) =>
+        normalizeStoredItems(f, store.blobs).some((item) => item.mimeType === "application/pdf"),
+      );
       break;
     case "recent":
       matched = matched.filter((f) => new Date(f.createdAt).getTime() >= sevenDaysAgoMs);
@@ -322,7 +556,9 @@ export async function listUserHostedFilesLocal(params: {
 
   const total = matched.length;
   const offset = (page - 1) * pageSize;
-  const paged = matched.slice(offset, offset + pageSize).map(toHostedFileRow);
+  const paged = matched
+    .slice(offset, offset + pageSize)
+    .map((f) => toHostedFileRow(f, store.blobs));
 
   return {
     items: paged,
@@ -333,26 +569,37 @@ export async function listUserHostedFilesLocal(params: {
   };
 }
 
-export async function getHostedFileByIdLocal(id: string): Promise<HostedFileRow | null> {
+export async function getHostedFileByIdLocal(id: string): Promise<HostedFileWithItems | null> {
   if (!isValidUuid(id)) return null;
   const store = await readStore();
   const found = store.files[id];
-  return found ? toHostedFileRow(found) : null;
+  return found ? toHostedFileRow(found, store.blobs) : null;
 }
 
-export async function getHostedFileBlobLocal(id: string) {
+export async function getHostedFileBlobLocal(id: string, itemId?: string) {
   if (!isValidUuid(id)) return null;
   const store = await readStore();
-  const meta = store.blobs[id];
-  if (!meta) return null;
-  const blobPath = resolveBlobPath(meta.blobFilename);
+  const file = store.files[id];
+  if (!file) return null;
+
+  const items = normalizeStoredItems(file, store.blobs);
+  const selected = itemId
+    ? items.find((item) => item.itemId === itemId)
+    : items[0];
+
+  if (!selected) return null;
+
+  const blobPath = resolveBlobPath(selected.blobFilename);
   if (!fs.existsSync(blobPath)) return null;
   const content = await fsp.readFile(blobPath);
   return {
     fileId: id,
+    itemId: selected.itemId,
     content,
-    sha256: meta.sha256,
-    updatedAt: new Date(meta.updatedAt),
+    sha256: selected.sha256,
+    mimeType: selected.mimeType,
+    originalFilename: selected.originalFilename,
+    updatedAt: new Date(file.updatedAt),
   };
 }
 
@@ -360,7 +607,7 @@ export async function updateHostedFileMetadataLocal(
   id: string,
   userId: string,
   updates: { title?: string; description?: string; visibility?: FileVisibility },
-): Promise<HostedFileRow | null> {
+): Promise<HostedFileWithItems | null> {
   if (!isValidUuid(id)) return null;
   return withLock(async () => {
     const store = await readStore();
@@ -373,31 +620,39 @@ export async function updateHostedFileMetadataLocal(
     existing.updatedAt = new Date().toISOString();
 
     await writeStoreAtomic(store);
-    return toHostedFileRow(existing);
+    return toHostedFileRow(existing, store.blobs);
   });
 }
 
 export async function replaceHostedFileContentLocal(params: {
   id: string;
   userId: string;
+  itemId?: string;
   originalFilename: string;
   mimeType: string;
   fileExtension: string;
   fileSize: number;
   buffer: Buffer;
   sha256: string;
-}): Promise<HostedFileRow | null> {
+}): Promise<HostedFileWithItems | null> {
   if (!isValidUuid(params.id)) return null;
   return withLock(async () => {
     const store = await readStore();
     const existing = store.files[params.id];
     if (!existing || existing.userId !== params.userId) return null;
 
+    const currentItems = normalizeStoredItems(existing, store.blobs);
+    const targetIndex = params.itemId
+      ? currentItems.findIndex((item) => item.itemId === params.itemId)
+      : 0;
+    if (targetIndex < 0) return null;
+
+    const targetItem = currentItems[targetIndex];
     const nextVersion = existing.version + 1;
-    const nextStoragePath = `hosted/${params.userId}/${params.id}/v${nextVersion}-${params.originalFilename}`;
-    const nextBlobFilename = `${params.id}-v${nextVersion}.bin`;
+    const nextStoragePath = `hosted/${params.userId}/${params.id}/${targetItem.itemId}/v${nextVersion}-${params.originalFilename}`;
+    const nextBlobFilename = `${params.id}-${targetItem.itemId}-v${nextVersion}.bin`;
     const nextBlobPath = resolveBlobPath(nextBlobFilename);
-    const prevBlobFilename = store.blobs[params.id]?.blobFilename;
+    const prevBlobFilename = targetItem.blobFilename;
 
     await ensureDirs();
     const tmpBlobPath = `${nextBlobPath}.${crypto.randomUUID()}.tmp`;
@@ -405,18 +660,31 @@ export async function replaceHostedFileContentLocal(params: {
     await fsp.rename(tmpBlobPath, nextBlobPath);
 
     const now = new Date().toISOString();
-    existing.originalFilename = params.originalFilename;
-    existing.storagePath = nextStoragePath;
-    existing.mimeType = params.mimeType;
-    existing.fileExtension = params.fileExtension;
-    existing.fileSize = params.fileSize;
+    currentItems[targetIndex] = {
+      ...targetItem,
+      originalFilename: params.originalFilename,
+      storagePath: nextStoragePath,
+      mimeType: params.mimeType,
+      fileExtension: params.fileExtension,
+      fileSize: params.fileSize,
+      sha256: params.sha256,
+      blobFilename: nextBlobFilename,
+    };
+
+    const primary = currentItems[0];
+    existing.items = currentItems;
+    existing.originalFilename = primary.originalFilename;
+    existing.storagePath = primary.storagePath;
+    existing.mimeType = primary.mimeType;
+    existing.fileExtension = primary.fileExtension;
+    existing.fileSize = currentItems.reduce((sum, item) => sum + Number(item.fileSize), 0);
     existing.version = nextVersion;
     existing.updatedAt = now;
 
     store.blobs[params.id] = {
       fileId: params.id,
-      blobFilename: nextBlobFilename,
-      sha256: params.sha256,
+      blobFilename: primary.blobFilename,
+      sha256: primary.sha256,
       updatedAt: now,
     };
 
@@ -426,7 +694,7 @@ export async function replaceHostedFileContentLocal(params: {
       await fsp.unlink(resolveBlobPath(prevBlobFilename)).catch(() => {});
     }
 
-    return toHostedFileRow(existing);
+    return toHostedFileRow(existing, store.blobs);
   });
 }
 
@@ -437,14 +705,20 @@ export async function deleteHostedFileLocal(id: string, userId: string): Promise
     const existing = store.files[id];
     if (!existing || existing.userId !== userId) return false;
 
-    const blobFilename = store.blobs[id]?.blobFilename;
+    const blobFilenames = new Set<string>();
+    const legacyBlob = store.blobs[id]?.blobFilename;
+    if (legacyBlob) blobFilenames.add(legacyBlob);
+    for (const item of existing.items ?? []) {
+      if (item.blobFilename) blobFilenames.add(item.blobFilename);
+    }
+
     delete store.files[id];
     delete store.blobs[id];
     store.events = store.events.filter((ev) => ev.fileId !== id);
 
     await writeStoreAtomic(store);
 
-    if (blobFilename) {
+    for (const blobFilename of blobFilenames) {
       await fsp.unlink(resolveBlobPath(blobFilename)).catch(() => {});
     }
     return true;
@@ -541,7 +815,7 @@ export async function getUserAnalyticsLocal(userId: string) {
     if (!entry) continue;
     if (ev.eventType === "view") entry.views += 1;
     else if (ev.eventType === "download") entry.downloads += 1;
-    else if (ev.eventType === "qr_scan") entry.qrScans += 1;
+    else if (ev.eventType === "qr_scan") entry.qrScanCount += 1;
   }
 
   return {

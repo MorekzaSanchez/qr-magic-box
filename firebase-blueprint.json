@@ -61,7 +61,11 @@
         },
         "fileSize": {
           "type": "integer",
-          "description": "File size in bytes (1 byte to 50 MB)."
+          "description": "Total hosted size in bytes across all items in the host (up to 25 files x 50 MB)."
+        },
+        "itemCount": {
+          "type": "integer",
+          "description": "Number of files bundled in this File Host (1 to 25)."
         },
         "visibility": {
           "type": "string",
@@ -70,7 +74,7 @@
         },
         "version": {
           "type": "integer",
-          "description": "Monotonically increasing replacement version."
+          "description": "Monotonically increasing replacement or bundle update version."
         },
         "hostedUrl": {
           "type": "string",
@@ -138,6 +142,34 @@
         }
       },
       "required": ["fileId", "ownerId", "eventType", "createdAt"]
+    },
+    "HostedFileStats": {
+      "title": "HostedFileStats",
+      "description": "Live Firebase view counter for a hosted QR design.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "viewCount": {
+          "type": "integer",
+          "description": "Total number of times this hosted QR file has been accessed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["fileId", "ownerId", "viewCount", "updatedAt"]
     }
   },
   "firestore": {
@@ -152,6 +184,12 @@
         "$ref": "#/entities/HostedFileEvent"
       },
       "description": "Analytics events linked to an existing hosted_files document."
+    },
+    "/hosted_file_stats/{fileId}": {
+      "schema": {
+        "$ref": "#/entities/HostedFileStats"
+      },
+      "description": "Publicly readable (when parent is public) Firebase view count document linked to hosted_files/{fileId}."
     }
   }
 }

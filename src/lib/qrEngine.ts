@@ -381,20 +381,90 @@ export function triggerBlobDownload(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
+export async function renderQrToPngBlob(
+  text: string,
+  config: QrRenderConfig,
+  transparent = false,
+): Promise<Blob> {
+  const canvas = document.createElement("canvas");
+  await renderQrToCanvas(canvas, text, config, transparent);
+  const blob = await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((b) => resolve(b), "image/png");
+  });
+  if (!blob) {
+    throw new Error("Could not encode QR code image.");
+  }
+  return blob;
+}
+
 export async function exportQrAsPng(
   text: string,
   config: QrRenderConfig,
   transparent: boolean,
   filename = transparent ? "qrcode-transparent.png" : "qrcode.png",
 ) {
-  const canvas = document.createElement("canvas");
-  await renderQrToCanvas(canvas, text, config, transparent);
-  await new Promise<void>((resolve) => {
-    canvas.toBlob((b) => {
-      if (b) triggerBlobDownload(b, filename);
-      resolve();
-    }, "image/png");
-  });
+  const blob = await renderQrToPngBlob(text, config, transparent);
+  triggerBlobDownload(blob, filename);
+}
+
+export type ShareQrResult = "shared" | "copied" | "downloaded" | "cancelled";
+
+export interface ShareQrOptions {
+  text: string;
+  config: QrRenderConfig;
+  transparent?: boolean;
+  filename?: string;
+  title?: string;
+  shareText?: string;
+}
+
+export async function shareQrImage({
+  text,
+  config,
+  transparent = false,
+  filename = "qrcode.png",
+  title = "QR Code",
+  shareText,
+}: ShareQrOptions): Promise<ShareQrResult> {
+  const blob = await renderQrToPngBlob(text, config, transparent);
+  const qrFile = new File([blob], filename, { type: "image/png" });
+
+  const nav = typeof navigator !== "undefined" ? navigator : undefined;
+  if (nav && typeof nav.share === "function") {
+    const canShareFiles =
+      typeof nav.canShare !== "function" || nav.canShare({ files: [qrFile] });
+    if (canShareFiles) {
+      try {
+        await nav.share({
+          title,
+          ...(shareText ? { text: shareText } : {}),
+          files: [qrFile],
+        });
+        return "shared";
+      } catch (err: unknown) {
+        if ((err as { name?: string })?.name === "AbortError") {
+          return "cancelled";
+        }
+        // Fall through to clipboard / download fallback if file sharing is blocked (e.g. iframe policy)
+      }
+    }
+  }
+
+  if (
+    nav?.clipboard &&
+    typeof nav.clipboard.write === "function" &&
+    typeof ClipboardItem !== "undefined"
+  ) {
+    try {
+      await nav.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      return "copied";
+    } catch {
+      // Fall through to download fallback
+    }
+  }
+
+  triggerBlobDownload(blob, filename);
+  return "downloaded";
 }
 
 export async function exportQrAsJpeg(

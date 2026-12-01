@@ -95,9 +95,16 @@ export function FileHostingWorkspace({
 
   if (loading) {
     return (
-      <Card className="border-border/60 bg-card/60 p-12 text-center backdrop-blur">
-        <Loader2 className="mx-auto h-6 w-6 animate-spin text-primary" />
-        <p className="mt-3 text-sm text-muted-foreground">Checking account session…</p>
+      <Card className="flex flex-col items-center justify-center gap-4 border-border/60 bg-card/60 p-12 text-center backdrop-blur">
+        <div className="relative flex h-16 w-16 items-center justify-center">
+          <div className="absolute -inset-1.5 animate-spin rounded-2xl border-2 border-primary/20 border-t-primary" />
+          <img
+            src="/assets/aistudio/QRForge_square_4add6a68.png"
+            alt="QR Forge"
+            className="h-14 w-14 rounded-xl border border-border/60 object-cover"
+          />
+        </div>
+        <p className="text-sm text-muted-foreground">Checking account session…</p>
       </Card>
     );
   }
@@ -105,13 +112,19 @@ export function FileHostingWorkspace({
   if (!user) {
     return (
       <Card className="border-border/60 bg-card/60 p-8 text-center backdrop-blur md:p-12">
-        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/15 text-primary">
-          <CloudUpload className="h-7 w-7" />
+        <div className="mx-auto flex justify-center">
+          <img
+            src="/assets/aistudio/QRForge_square_4add6a68.png"
+            alt="QR Forge"
+            className="h-20 w-20 rounded-2xl border border-border/60 object-cover shadow-lg"
+            style={{ boxShadow: "var(--shadow-glow)" }}
+          />
         </div>
         <h2 className="mt-5 text-2xl font-bold">QR Forge File Hosting</h2>
         <p className="mx-auto mt-2 max-w-lg text-sm text-muted-foreground">
-          Upload PNG, JPG, WEBP, GIF, SVG, or PDF designs to private cloud storage, get permanent
-          shareable links, replace designs without changing printed QR codes, and track views.
+          Upload PNG, JPG, WEBP, GIF, SVG, or PDF designs to private cloud storage—even bundle
+          multiple files into one File Host—replace or add files without changing printed QR codes,
+          and track views.
         </p>
         <div className="mt-6 flex flex-col items-center gap-3">
           <Button onClick={handleSignIn} disabled={signingIn} size="lg" className="gap-2">

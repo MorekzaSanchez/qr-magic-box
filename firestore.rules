@@ -65,6 +65,7 @@ service cloud.firestore {
           'mimeType',
           'fileExtension',
           'fileSize',
+          'itemCount',
           'visibility',
           'version',
           'hostedUrl',
@@ -88,7 +89,8 @@ service cloud.firestore {
           'application/pdf'
         ]
         && data.fileExtension is string && data.fileExtension in ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'pdf']
-        && data.fileSize is int && data.fileSize > 0 && data.fileSize <= 52428800
+        && data.fileSize is int && data.fileSize > 0 && data.fileSize <= 1310720000
+        && (!('itemCount' in data) || (data.itemCount is int && data.itemCount >= 1 && data.itemCount <= 25))
         && data.visibility is string && data.visibility in ['public', 'private']
         && data.version is int && data.version >= 1 && data.version <= 100000
         && data.hostedUrl is string && data.hostedUrl.size() >= 1 && data.hostedUrl.size() <= 500
@@ -105,6 +107,16 @@ service cloud.firestore {
         && data.eventType is string && data.eventType in ['view', 'download', 'qr_scan']
         && data.createdAt is timestamp
         && data.createdAt == request.time;
+    }
+
+    function isValidHostedFileStats(data) {
+      return data.keys().hasAll(['fileId', 'ownerId', 'viewCount', 'updatedAt'])
+        && data.keys().hasOnly(['fileId', 'ownerId', 'viewCount', 'updatedAt'])
+        && isValidId(data.fileId)
+        && isValidId(data.ownerId)
+        && data.viewCount is int && data.viewCount >= 1 && data.viewCount <= 100000000
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
     }
 
     match /hosted_files/{fileId} {
@@ -132,7 +144,7 @@ service cloud.firestore {
           // Action: Edit metadata
           incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'visibility', 'updatedAt'])
           ||
-          // Action: Dynamic file replacement
+          // Action: Dynamic file replacement or multi-file bundle item changes
           (
             incoming().version == existing().version + 1
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -141,6 +153,7 @@ service cloud.firestore {
               'mimeType',
               'fileExtension',
               'fileSize',
+              'itemCount',
               'version',
               'metadata',
               'updatedAt'
@@ -169,6 +182,52 @@ service cloud.firestore {
         );
 
       allow update, delete: if false;
+    }
+
+    match /hosted_file_stats/{fileId} {
+      allow get: if isValidId(fileId)
+        && exists(/databases/$(database)/documents/hosted_files/$(fileId))
+        && (
+          get(/databases/$(database)/documents/hosted_files/$(fileId)).data.visibility == 'public'
+          || (
+            isSignedIn()
+            && get(/databases/$(database)/documents/hosted_files/$(fileId)).data.userId == request.auth.uid
+          )
+        );
+
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isValidId(fileId)
+        && isValidHostedFileStats(incoming())
+        && incoming().fileId == fileId
+        && exists(/databases/$(database)/documents/hosted_files/$(fileId))
+        && incoming().ownerId == get(/databases/$(database)/documents/hosted_files/$(fileId)).data.userId
+        && (
+          get(/databases/$(database)/documents/hosted_files/$(fileId)).data.visibility == 'public'
+          || (
+            isSignedIn()
+            && get(/databases/$(database)/documents/hosted_files/$(fileId)).data.userId == request.auth.uid
+          )
+        );
+
+      allow update: if isValidId(fileId)
+        && isValidHostedFileStats(incoming())
+        && incoming().fileId == existing().fileId
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['viewCount', 'updatedAt'])
+        && incoming().viewCount == existing().viewCount + 1
+        && exists(/databases/$(database)/documents/hosted_files/$(fileId))
+        && (
+          get(/databases/$(database)/documents/hosted_files/$(fileId)).data.visibility == 'public'
+          || (
+            isSignedIn()
+            && get(/databases/$(database)/documents/hosted_files/$(fileId)).data.userId == request.auth.uid
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(fileId)
+        && existing().ownerId == request.auth.uid;
     }
   }
 }

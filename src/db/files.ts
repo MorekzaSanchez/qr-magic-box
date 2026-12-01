@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import { and, asc, desc, eq, gte, ilike, or, sql } from "drizzle-orm";
 import { db, isDatabaseUnavailableError, isPostgresConfiguredAndReachable } from "./index.ts";
-import { hostedFileBlobs, hostedFileEvents, hostedFiles } from "./schema.ts";
+import { hostedFileBlobs, hostedFileEvents, hostedFiles, type HostedFileRow } from "./schema.ts";
 import {
+  addItemsToHostedFileLocal,
   createHostedFileLocal,
   deleteHostedFileLocal,
   getHostedFileBlobLocal,
@@ -10,6 +11,7 @@ import {
   getUserAnalyticsLocal,
   listUserHostedFilesLocal,
   recordFileEventLocal,
+  removeItemFromHostedFileLocal,
   replaceHostedFileContentLocal,
   updateHostedFileMetadataLocal,
 } from "../server/localFileStore.ts";
@@ -18,6 +20,15 @@ export type FileVisibility = "public" | "private";
 export type FileFilter = "all" | "images" | "pdfs" | "recent" | "public" | "private";
 export type FileSort = "newest" | "oldest" | "name" | "largest" | "smallest";
 export type FileEventType = "view" | "download" | "qr_scan";
+
+export interface CreateFileAttachmentInput {
+  originalFilename: string;
+  mimeType: string;
+  fileExtension: string;
+  fileSize: number;
+  buffer: Buffer;
+  sha256: string;
+}
 
 export interface CreateFileInput {
   userId: string;
@@ -30,9 +41,45 @@ export interface CreateFileInput {
   visibility: FileVisibility;
   buffer: Buffer;
   sha256: string;
+  attachments?: CreateFileAttachmentInput[];
 }
 
-export async function createHostedFile(input: CreateFileInput) {
+export interface HostedFileAttachmentRecord {
+  itemId: string;
+  originalFilename: string;
+  storagePath: string;
+  mimeType: string;
+  fileExtension: string;
+  fileSize: number;
+  sha256: string;
+  order: number;
+  createdAt: Date;
+}
+
+export type HostedFileWithItems = HostedFileRow & {
+  items?: HostedFileAttachmentRecord[];
+};
+
+function withSynthesizedItems(file: HostedFileRow): HostedFileWithItems {
+  return {
+    ...file,
+    items: [
+      {
+        itemId: file.id,
+        originalFilename: file.originalFilename,
+        storagePath: file.storagePath,
+        mimeType: file.mimeType,
+        fileExtension: file.fileExtension,
+        fileSize: Number(file.fileSize),
+        sha256: "",
+        order: 0,
+        createdAt: file.createdAt,
+      },
+    ],
+  };
+}
+
+export async function createHostedFile(input: CreateFileInput): Promise<HostedFileWithItems> {
   if (!isPostgresConfiguredAndReachable()) {
     return createHostedFileLocal(input);
   }
@@ -64,7 +111,7 @@ export async function createHostedFile(input: CreateFileInput) {
         sha256: input.sha256,
       });
 
-      return file;
+      return withSynthesizedItems(file);
     });
   } catch (error) {
     if (isDatabaseUnavailableError(error)) {
@@ -75,6 +122,23 @@ export async function createHostedFile(input: CreateFileInput) {
   }
 }
 
+export async function addHostedFileItems(params: {
+  id: string;
+  userId: string;
+  attachments: CreateFileAttachmentInput[];
+}): Promise<HostedFileWithItems | null> {
+  // Multi-item bundles are managed via localFileStore when Cloud SQL is unavailable.
+  return addItemsToHostedFileLocal(params);
+}
+
+export async function removeHostedFileItem(params: {
+  id: string;
+  itemId: string;
+  userId: string;
+}): Promise<HostedFileWithItems | null> {
+  return removeItemFromHostedFileLocal(params);
+}
+
 export async function listUserHostedFiles(params: {
   userId: string;
   search?: string;
@@ -82,7 +146,13 @@ export async function listUserHostedFiles(params: {
   sort?: FileSort;
   page?: number;
   pageSize?: number;
-}) {
+}): Promise<{
+  items: HostedFileWithItems[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}> {
   if (!isPostgresConfiguredAndReachable()) {
     return listUserHostedFilesLocal(params);
   }
@@ -162,7 +232,7 @@ export async function listUserHostedFiles(params: {
 
     const total = countRows[0]?.count ?? 0;
     return {
-      items,
+      items: items.map(withSynthesizedItems),
       total,
       page,
       pageSize,
@@ -177,7 +247,7 @@ export async function listUserHostedFiles(params: {
   }
 }
 
-export async function getHostedFileById(id: string) {
+export async function getHostedFileById(id: string): Promise<HostedFileWithItems | null> {
   if (!isPostgresConfiguredAndReachable()) {
     return getHostedFileByIdLocal(id);
   }
@@ -187,7 +257,7 @@ export async function getHostedFileById(id: string) {
       .from(hostedFiles)
       .where(eq(hostedFiles.id, id))
       .limit(1);
-    return rows[0] ?? null;
+    return rows[0] ? withSynthesizedItems(rows[0]) : null;
   } catch (error) {
     if (isDatabaseUnavailableError(error)) {
       return getHostedFileByIdLocal(id);
@@ -197,9 +267,9 @@ export async function getHostedFileById(id: string) {
   }
 }
 
-export async function getHostedFileBlob(id: string) {
+export async function getHostedFileBlob(id: string, itemId?: string) {
   if (!isPostgresConfiguredAndReachable()) {
-    return getHostedFileBlobLocal(id);
+    return getHostedFileBlobLocal(id, itemId);
   }
   try {
     const rows = await db
@@ -207,10 +277,16 @@ export async function getHostedFileBlob(id: string) {
       .from(hostedFileBlobs)
       .where(eq(hostedFileBlobs.fileId, id))
       .limit(1);
-    return rows[0] ?? null;
+    if (!rows[0]) return null;
+    return {
+      ...rows[0],
+      itemId: id,
+      mimeType: undefined as string | undefined,
+      originalFilename: undefined as string | undefined,
+    };
   } catch (error) {
     if (isDatabaseUnavailableError(error)) {
-      return getHostedFileBlobLocal(id);
+      return getHostedFileBlobLocal(id, itemId);
     }
     console.error("Failed to fetch hosted file content:", error);
     throw new Error("Could not retrieve file content.", { cause: error });
@@ -221,7 +297,7 @@ export async function updateHostedFileMetadata(
   id: string,
   userId: string,
   updates: { title?: string; description?: string; visibility?: FileVisibility },
-) {
+): Promise<HostedFileWithItems | null> {
   if (!isPostgresConfiguredAndReachable()) {
     return updateHostedFileMetadataLocal(id, userId, updates);
   }
@@ -236,7 +312,7 @@ export async function updateHostedFileMetadata(
       })
       .where(and(eq(hostedFiles.id, id), eq(hostedFiles.userId, userId)))
       .returning();
-    return rows[0] ?? null;
+    return rows[0] ? withSynthesizedItems(rows[0]) : null;
   } catch (error) {
     if (isDatabaseUnavailableError(error)) {
       return updateHostedFileMetadataLocal(id, userId, updates);
@@ -249,13 +325,14 @@ export async function updateHostedFileMetadata(
 export async function replaceHostedFileContent(params: {
   id: string;
   userId: string;
+  itemId?: string;
   originalFilename: string;
   mimeType: string;
   fileExtension: string;
   fileSize: number;
   buffer: Buffer;
   sha256: string;
-}) {
+}): Promise<HostedFileWithItems | null> {
   if (!isPostgresConfiguredAndReachable()) {
     return replaceHostedFileContentLocal(params);
   }
@@ -297,7 +374,7 @@ export async function replaceHostedFileContent(params: {
         })
         .where(eq(hostedFileBlobs.fileId, params.id));
 
-      return updated;
+      return withSynthesizedItems(updated);
     });
   } catch (error) {
     if (isDatabaseUnavailableError(error)) {
@@ -367,7 +444,6 @@ export async function recordFileEvent(params: {
       return recordFileEventLocal(params);
     }
     console.error("Failed to record file event:", error);
-    // Non-fatal analytics write
   }
 }
 
@@ -435,7 +511,6 @@ export async function getUserAnalytics(userId: string) {
         hostedFileEvents.eventType,
       );
 
-    // Build continuous 14-day series from real database counts
     const dayMap = new Map<string, { date: string; views: number; downloads: number; qrScans: number }>();
     for (let i = 13; i >= 0; i--) {
       const d = new Date(Date.now() - i * 24 * 60 * 60 * 1000);

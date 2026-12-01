@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -8,13 +8,14 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/hooks/use-toast";
-import { Copy, Download, ExternalLink, QrCode, Share2, SlidersHorizontal } from "lucide-react";
+import { Copy, Download, ExternalLink, Share2, SlidersHorizontal } from "lucide-react";
 import type { HostedFileItem } from "@/types/hostedFiles";
 import {
   exportQrAsPdf,
   exportQrAsPng,
   exportQrAsSvg,
   renderQrToCanvas,
+  shareQrImage,
   type QrRenderConfig,
 } from "@/lib/qrEngine";
 
@@ -33,14 +34,25 @@ export function HostedQrPreviewModal({
   qrConfig,
   onCustomizeQr,
 }: HostedQrPreviewModalProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
+  const [renderError, setRenderError] = useState(false);
 
   useEffect(() => {
-    if (!open || !file || !canvasRef.current) return;
-    renderQrToCanvas(canvasRef.current, file.hostedUrl, { ...qrConfig, size: 320 }, false).catch(
-      () => {},
-    );
-  }, [open, file, qrConfig]);
+    if (!open || !file || !canvasEl) return;
+    let cancelled = false;
+    setRenderError(false);
+
+    const raf = requestAnimationFrame(() => {
+      renderQrToCanvas(canvasEl, file.hostedUrl, { ...qrConfig, size: 320 }, false).catch(() => {
+        if (!cancelled) setRenderError(true);
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [open, file, qrConfig, canvasEl]);
 
   if (!file) return null;
 
@@ -49,40 +61,73 @@ export function HostedQrPreviewModal({
     toast({ title: "URL copied", description: file.hostedUrl });
   };
 
-  const shareUrl = async () => {
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: file.title, url: file.hostedUrl });
-        return;
-      } catch {
-        // Fallback to clipboard if user cancels or share fails
+  const shareQr = async () => {
+    try {
+      const outcome = await shareQrImage({
+        text: file.hostedUrl,
+        config: qrConfig,
+        filename: `${file.fileExtension}-qr.png`,
+        title: `QR Code for ${file.title}`,
+      });
+      if (outcome === "shared") {
+        toast({ title: "QR code shared" });
+      } else if (outcome === "copied") {
+        toast({ title: "QR image copied", description: "Ready to paste and share." });
+      } else if (outcome === "downloaded") {
+        toast({
+          title: "QR image downloaded",
+          description: `Saved ${file.fileExtension}-qr.png for sharing.`,
+        });
       }
+    } catch {
+      toast({ title: "Could not share QR code", variant: "destructive" });
     }
-    await copyUrl();
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <QrCode className="h-4 w-4 text-primary" />
-            QR Code for {file.title}
+      <DialogContent className="w-[calc(100vw-2rem)] max-w-md overflow-hidden p-6">
+        <DialogHeader className="min-w-0 pr-6 text-left">
+          <DialogTitle className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/assets/aistudio/QRForge_square_4add6a68.png"
+              alt="QR Forge"
+              className="h-6 w-6 shrink-0 rounded-md object-cover"
+            />
+            <span className="truncate">QR Code for {file.title}</span>
           </DialogTitle>
-          <DialogDescription className="truncate font-mono text-xs">
-            {file.hostedUrl}
+          <DialogDescription className="sr-only">
+            Preview, export, and share the QR code for {file.title}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col items-center gap-5 py-2">
-          <div
-            className="rounded-2xl p-4"
-            style={{ background: qrConfig.bgColor, boxShadow: "var(--shadow-glow)" }}
-          >
-            <canvas ref={canvasRef} className="block h-[220px] w-[220px] rounded-lg" />
+        <div className="flex min-w-0 flex-col items-center gap-4 pt-1">
+          <div className="w-full min-w-0 rounded-lg border border-border/70 bg-muted/40 px-3 py-2">
+            <p className="break-all font-mono text-[11px] leading-relaxed text-muted-foreground select-all">
+              {file.hostedUrl}
+            </p>
           </div>
 
-          <div className="grid w-full grid-cols-2 gap-2.5 sm:grid-cols-3">
+          <div
+            className="mx-auto flex items-center justify-center rounded-2xl border border-border/40 p-4"
+            style={{ background: qrConfig.bgColor, boxShadow: "var(--shadow-glow)" }}
+          >
+            {renderError ? (
+              <div className="flex h-[220px] w-[220px] items-center justify-center text-center text-xs text-muted-foreground">
+                Unable to render QR preview.
+              </div>
+            ) : (
+              <canvas
+                ref={setCanvasEl}
+                width={320}
+                height={320}
+                className="block h-[220px] w-[220px] rounded-lg"
+                style={{ imageRendering: "pixelated" }}
+              />
+            )}
+          </div>
+
+          <div className="grid w-full grid-cols-3 gap-2">
             <Button
               variant="default"
               size="sm"
@@ -106,7 +151,7 @@ export function HostedQrPreviewModal({
             <Button
               variant="secondary"
               size="sm"
-              className="gap-1.5 col-span-2 sm:col-span-1"
+              className="gap-1.5"
               onClick={() =>
                 exportQrAsPdf(file.hostedUrl, qrConfig, `${file.fileExtension}-qr.pdf`)
               }
@@ -115,16 +160,16 @@ export function HostedQrPreviewModal({
             </Button>
           </div>
 
-          <div className="grid w-full grid-cols-2 gap-2.5">
+          <div className="grid w-full grid-cols-2 gap-2">
             <Button variant="outline" size="sm" className="gap-1.5" onClick={copyUrl}>
               <Copy className="h-3.5 w-3.5" /> Copy URL
             </Button>
-            <Button variant="outline" size="sm" className="gap-1.5" onClick={shareUrl}>
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={shareQr}>
               <Share2 className="h-3.5 w-3.5" /> Share
             </Button>
             <Button variant="outline" size="sm" className="gap-1.5" asChild>
               <a href={`/file/${file.id}`} target="_blank" rel="noopener noreferrer">
-                <ExternalLink className="h-3.5 w-3.5" /> Open Design
+                <ExternalLink className="h-3.5 w-3.5" /> Open Host
               </a>
             </Button>
             <Button

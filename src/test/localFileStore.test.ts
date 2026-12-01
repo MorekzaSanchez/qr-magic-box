@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { getOrCreateUser, getUserSettings, updateUserUploadLimit } from "../db/users";
 import {
+  addHostedFileItems,
   createHostedFile,
   deleteHostedFile,
   getHostedFileBlob,
@@ -9,6 +10,7 @@ import {
   getUserAnalytics,
   listUserHostedFiles,
   recordFileEvent,
+  removeHostedFileItem,
   replaceHostedFileContent,
   updateHostedFileMetadata,
 } from "../db/files";
@@ -42,6 +44,7 @@ describe("Database fallback when Cloud SQL socket is unavailable", () => {
 
     expect(created.id).toBeTruthy();
     expect(created.version).toBe(1);
+    expect(created.items?.length).toBe(1);
 
     const fetched = await getHostedFileById(created.id);
     expect(fetched?.title).toBe("Sample Menu");
@@ -84,5 +87,85 @@ describe("Database fallback when Cloud SQL socket is unavailable", () => {
     const deleted = await deleteHostedFile(created.id, uid);
     expect(deleted).toBe(true);
     expect(await getHostedFileById(created.id)).toBeNull();
+  });
+
+  it("supports creating multi-file hosts, adding items, streaming per itemId, and removing an item", async () => {
+    const uid = `test-multi-${crypto.randomUUID()}`;
+    await getOrCreateUser(uid, "multi@qrforge.app", "Multi Tester");
+
+    const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+    const pdfBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+    const extraBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+
+    const shaImg = crypto.createHash("sha256").update(imgBytes).digest("hex");
+    const shaPdf = crypto.createHash("sha256").update(pdfBytes).digest("hex");
+    const shaExtra = crypto.createHash("sha256").update(extraBytes).digest("hex");
+
+    const bundle = await createHostedFile({
+      userId: uid,
+      title: "Event Pack",
+      description: "Flyer + Poster",
+      originalFilename: "poster.png",
+      mimeType: "image/png",
+      fileExtension: "png",
+      fileSize: imgBytes.length + pdfBytes.length,
+      visibility: "public",
+      buffer: imgBytes,
+      sha256: shaImg,
+      attachments: [
+        {
+          originalFilename: "poster.png",
+          mimeType: "image/png",
+          fileExtension: "png",
+          fileSize: imgBytes.length,
+          buffer: imgBytes,
+          sha256: shaImg,
+        },
+        {
+          originalFilename: "schedule.pdf",
+          mimeType: "application/pdf",
+          fileExtension: "pdf",
+          fileSize: pdfBytes.length,
+          buffer: pdfBytes,
+          sha256: shaPdf,
+        },
+      ],
+    });
+
+    expect(bundle.items?.length).toBe(2);
+    expect(bundle.fileSize).toBe(imgBytes.length + pdfBytes.length);
+
+    const secondItem = bundle.items![1];
+    const secondBlob = await getHostedFileBlob(bundle.id, secondItem.itemId);
+    expect(secondBlob?.content.equals(pdfBytes)).toBe(true);
+    expect(secondBlob?.mimeType).toBe("application/pdf");
+
+    const added = await addHostedFileItems({
+      id: bundle.id,
+      userId: uid,
+      attachments: [
+        {
+          originalFilename: "badge.jpg",
+          mimeType: "image/jpeg",
+          fileExtension: "jpg",
+          fileSize: extraBytes.length,
+          buffer: extraBytes,
+          sha256: shaExtra,
+        },
+      ],
+    });
+    expect(added?.items?.length).toBe(3);
+    expect(added?.version).toBe(2);
+    expect(added?.fileSize).toBe(imgBytes.length + pdfBytes.length + extraBytes.length);
+
+    const afterRemove = await removeHostedFileItem({
+      id: bundle.id,
+      itemId: secondItem.itemId,
+      userId: uid,
+    });
+    expect(afterRemove?.items?.length).toBe(2);
+    expect(afterRemove?.fileSize).toBe(imgBytes.length + extraBytes.length);
+
+    expect(await deleteHostedFile(bundle.id, uid)).toBe(true);
   });
 });

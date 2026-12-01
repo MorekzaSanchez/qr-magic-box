@@ -11,13 +11,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "@/hooks/use-toast";
-import { Download, QrCode, Sparkles, Layers, Loader2, ScanLine, Upload, Copy, ExternalLink, X, Camera, ImageIcon, CloudUpload, LogIn, LogOut } from "lucide-react";
+import { Download, QrCode, Sparkles, Layers, Loader2, ScanLine, Share2, Upload, Copy, ExternalLink, X, Camera, ImageIcon, CloudUpload, LogIn, LogOut } from "lucide-react";
 import jsQR from "jsqr";
 import { useAuth } from "@/contexts/AuthContext";
 import { FileHostingWorkspace } from "@/components/hosting/FileHostingWorkspace";
 import {
   renderQrToCanvas,
   renderQrToSvgString,
+  shareQrImage,
   type QrEyeStyle,
   type QrModuleStyle,
   type QrRenderConfig,
@@ -35,7 +36,7 @@ type ECLevel = "L" | "M" | "Q" | "H";
 const Index = () => {
   const { user, signInWithGoogle, signOut } = useAuth();
   const [activeTab, setActiveTab] = useState<"single" | "bulk" | "scan" | "hosting">("single");
-  const [text, setText] = useState("https://lovable.dev");
+  const [text, setText] = useState("https://qrforge.app");
   const [size, setSize] = useState(512);
   const [margin, setMargin] = useState(2);
   const [fgColor, setFgColor] = useState("#0afba1");
@@ -182,7 +183,7 @@ const Index = () => {
     ctx.restore();
   };
 
-  const [bulkInput, setBulkInput] = useState("https://lovable.dev\nhttps://github.com\nhttps://example.com");
+  const [bulkInput, setBulkInput] = useState("https://qrforge.app\nhttps://github.com\nhttps://example.com");
   const [bulkFormat, setBulkFormat] = useState<BulkFormat>("png");
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkProgress, setBulkProgress] = useState(0);
@@ -646,6 +647,27 @@ const Index = () => {
     toast({ title: "Downloaded", description: "qrcode.pdf" });
   };
 
+  const shareQR = async () => {
+    if (!text.trim()) return;
+    try {
+      const outcome = await shareQrImage({
+        text,
+        config: qrConfig,
+        filename: "qrcode.png",
+        title: "QR Forge QR Code",
+      });
+      if (outcome === "shared") {
+        toast({ title: "QR code shared" });
+      } else if (outcome === "copied") {
+        toast({ title: "QR image copied", description: "Ready to paste and share." });
+      } else if (outcome === "downloaded") {
+        toast({ title: "QR image downloaded", description: "Saved qrcode.png for sharing." });
+      }
+    } catch {
+      toast({ title: "Could not share QR code", variant: "destructive" });
+    }
+  };
+
   const generateBulk = async () => {
     if (bulkValues.length === 0) {
       toast({ title: "No values", description: "Paste at least one URL or text.", variant: "destructive" });
@@ -745,6 +767,14 @@ const Index = () => {
         </div>
 
         <header className="mb-12 text-center">
+          <div className="mx-auto mb-5 flex justify-center">
+            <img
+              src="/assets/aistudio/QRForge_square_4add6a68.png"
+              alt="QR Forge — Scan · Host · Share"
+              className="h-24 w-24 rounded-2xl border border-border/60 object-cover shadow-lg md:h-28 md:w-28"
+              style={{ boxShadow: "var(--shadow-glow)" }}
+            />
+          </div>
           <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-border bg-card/50 px-4 py-1.5 text-xs text-muted-foreground backdrop-blur">
             <Sparkles className="h-3.5 w-3.5 text-primary" />
             Free · No sign-up · Unlimited
@@ -753,7 +783,7 @@ const Index = () => {
             QR Forge
           </h1>
           <p className="mx-auto mt-4 max-w-xl text-muted-foreground">
-            Craft beautiful QR codes, host image &amp; PDF designs, and export in PNG, JPEG, SVG, or PDF.
+            Craft beautiful QR codes, host image &amp; PDF bundles, and export in PNG, JPEG, SVG, or PDF.
           </p>
         </header>
 
@@ -990,8 +1020,11 @@ const Index = () => {
               <Button onClick={downloadSVG} className="gap-2" variant="secondary">
                 <Download className="h-4 w-4" /> SVG
               </Button>
-              <Button onClick={downloadPDF} className="gap-2 sm:col-span-2" variant="secondary">
+              <Button onClick={downloadPDF} className="gap-2" variant="secondary">
                 <Download className="h-4 w-4" /> PDF
+              </Button>
+              <Button onClick={shareQR} disabled={!text.trim()} className="gap-2" variant="outline">
+                <Share2 className="h-4 w-4" /> Share
               </Button>
             </div>
           </Card>
@@ -1435,9 +1468,13 @@ const Index = () => {
           </TabsContent>
         </Tabs>
 
-        <footer className="mt-12 flex items-center justify-center gap-2 text-xs text-muted-foreground">
-          <QrCode className="h-3.5 w-3.5" />
-          QR generation runs locally; hosted designs are stored privately in the cloud.
+        <footer className="mt-12 flex items-center justify-center gap-2.5 text-xs text-muted-foreground">
+          <img
+            src="/assets/aistudio/QRForge_square_4add6a68.png"
+            alt="QR Forge"
+            className="h-5 w-5 rounded object-cover"
+          />
+          <span>QR Forge · QR generation runs locally; hosted designs are stored privately in the cloud.</span>
         </footer>
       </div>
     </main>

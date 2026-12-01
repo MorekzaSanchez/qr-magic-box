@@ -1,8 +1,10 @@
+import JSZip from "jszip";
 import type {
   AnalyticsResponse,
   FileFilter,
   FileSort,
   FileVisibility,
+  HostedFileAttachment,
   HostedFileItem,
   HostedFilesResponse,
 } from "@/types/hostedFiles";
@@ -17,8 +19,14 @@ async function parseJsonError(res: Response): Promise<string> {
   return `Request failed (${res.status})`;
 }
 
-export function getHostedContentUrl(fileId: string, version?: number, download = false): string {
+export function getHostedContentUrl(
+  fileId: string,
+  version?: number,
+  download = false,
+  itemId?: string,
+): string {
   const params = new URLSearchParams();
+  if (itemId) params.set("itemId", itemId);
   if (version !== undefined) params.set("v", String(version));
   if (download) params.set("download", "1");
   const qs = params.toString();
@@ -28,8 +36,12 @@ export function getHostedContentUrl(fileId: string, version?: number, download =
 export async function downloadHostedOriginal(
   file: HostedFileItem,
   token?: string | null,
+  item?: HostedFileAttachment,
 ): Promise<void> {
-  const url = getHostedContentUrl(file.id, file.version, true);
+  const targetItemId = item?.itemId;
+  const targetFilename = item?.originalFilename || file.originalFilename;
+  const url = getHostedContentUrl(file.id, file.version, true, targetItemId);
+
   if (file.visibility === "private" && token) {
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
@@ -41,7 +53,7 @@ export async function downloadHostedOriginal(
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = objUrl;
-    a.download = file.originalFilename;
+    a.download = targetFilename;
     a.click();
     URL.revokeObjectURL(objUrl);
     return;
@@ -49,12 +61,76 @@ export async function downloadHostedOriginal(
 
   const a = document.createElement("a");
   a.href = url;
-  a.download = file.originalFilename;
+  a.download = targetFilename;
   a.click();
 }
 
+export async function downloadHostedBundleZip(
+  file: HostedFileItem,
+  token?: string | null,
+): Promise<void> {
+  const items =
+    file.items && file.items.length > 0
+      ? file.items
+      : [
+          {
+            itemId: file.id,
+            originalFilename: file.originalFilename,
+            storagePath: file.storagePath,
+            mimeType: file.mimeType,
+            fileExtension: file.fileExtension,
+            fileSize: file.fileSize,
+            sha256: "",
+            order: 0,
+            contentUrl: file.contentUrl,
+            createdAt: file.createdAt,
+          },
+        ];
+
+  const zip = new JSZip();
+  const usedNames = new Map<string, number>();
+
+  for (const item of items) {
+    const url = getHostedContentUrl(file.id, file.version, false, item.itemId);
+    const headers: Record<string, string> = {};
+    if (file.visibility === "private" && token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      throw new Error(await parseJsonError(res));
+    }
+    const blob = await res.blob();
+    let entryName = item.originalFilename;
+    const count = usedNames.get(entryName) ?? 0;
+    usedNames.set(entryName, count + 1);
+    if (count > 0) {
+      const dotIdx = entryName.lastIndexOf(".");
+      entryName =
+        dotIdx > 0
+          ? `${entryName.slice(0, dotIdx)}_${count + 1}${entryName.slice(dotIdx)}`
+          : `${entryName}_${count + 1}`;
+    }
+    zip.file(entryName, blob);
+  }
+
+  const zipBlob = await zip.generateAsync({ type: "blob" });
+  const objUrl = URL.createObjectURL(zipBlob);
+  const safeTitle =
+    file.title
+      .replace(/[^a-zA-Z0-9._-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 50) || "hosted-files";
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = `${safeTitle}.zip`;
+  a.click();
+  URL.revokeObjectURL(objUrl);
+}
+
 export function uploadDesignWithProgress(params: {
-  file: File;
+  file?: File;
+  files?: File[];
   title: string;
   description: string;
   visibility: FileVisibility;
@@ -65,7 +141,15 @@ export function uploadDesignWithProgress(params: {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const form = new FormData();
-    form.append("file", params.file);
+    const fileList =
+      params.files && params.files.length > 0
+        ? params.files
+        : params.file
+        ? [params.file]
+        : [];
+    for (const f of fileList) {
+      form.append("files", f);
+    }
     form.append("title", params.title);
     form.append("description", params.description);
     form.append("visibility", params.visibility);
@@ -118,8 +202,88 @@ export function uploadDesignWithProgress(params: {
   });
 }
 
+export function addItemsToHostedFileWithProgress(params: {
+  fileId: string;
+  files: File[];
+  token: string;
+  onProgress: (percent: number) => void;
+  signal?: AbortSignal;
+}): Promise<HostedFileItem> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const form = new FormData();
+    for (const f of params.files) {
+      form.append("files", f);
+    }
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException("Upload cancelled", "AbortError"));
+    };
+
+    if (params.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+
+    xhr.upload.addEventListener("progress", (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        params.onProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
+      }
+    });
+
+    xhr.addEventListener("load", () => {
+      params.signal?.removeEventListener("abort", onAbort);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const data = JSON.parse(xhr.responseText);
+          params.onProgress(100);
+          resolve(data.file as HostedFileItem);
+        } catch {
+          reject(new Error("Invalid server response."));
+        }
+      } else {
+        try {
+          const data = JSON.parse(xhr.responseText);
+          reject(new Error(data?.error || `Failed to add files (${xhr.status})`));
+        } catch {
+          reject(new Error(`Failed to add files (${xhr.status})`));
+        }
+      }
+    });
+
+    xhr.addEventListener("error", () => {
+      params.signal?.removeEventListener("abort", onAbort);
+      reject(new Error("Network error while adding files."));
+    });
+
+    xhr.open("POST", `/api/files/${encodeURIComponent(params.fileId)}/items`);
+    xhr.setRequestHeader("Authorization", `Bearer ${params.token}`);
+    xhr.send(form);
+  });
+}
+
+export async function removeHostedFileItemApi(
+  token: string,
+  fileId: string,
+  itemId: string,
+): Promise<HostedFileItem> {
+  const res = await fetch(
+    `/api/files/${encodeURIComponent(fileId)}/items/${encodeURIComponent(itemId)}`,
+    {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  );
+  if (!res.ok) throw new Error(await parseJsonError(res));
+  const data = await res.json();
+  return data.file as HostedFileItem;
+}
+
 export function replaceDesignWithProgress(params: {
   fileId: string;
+  itemId?: string;
   file: File;
   token: string;
   onProgress: (percent: number) => void;
@@ -129,6 +293,9 @@ export function replaceDesignWithProgress(params: {
     const xhr = new XMLHttpRequest();
     const form = new FormData();
     form.append("file", params.file);
+    if (params.itemId) {
+      form.append("itemId", params.itemId);
+    }
 
     const onAbort = () => {
       xhr.abort();

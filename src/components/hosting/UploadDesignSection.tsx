@@ -18,7 +18,9 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FilePlus2,
   FileText,
+  Files,
   Globe,
   ImageIcon,
   Loader2,
@@ -35,14 +37,23 @@ import {
   formatBytes,
   validateClientFile,
 } from "@/lib/fileValidation";
-import { downloadHostedOriginal, uploadDesignWithProgress } from "@/lib/hostedFilesApi";
-import { syncHostedFileToFirestore } from "@/lib/firestoreFiles";
+import {
+  addItemsToHostedFileWithProgress,
+  downloadHostedBundleZip,
+  downloadHostedOriginal,
+  uploadDesignWithProgress,
+} from "@/lib/hostedFilesApi";
+import {
+  replaceHostedFileInFirestore,
+  syncHostedFileToFirestore,
+} from "@/lib/firestoreFiles";
 import { HostedFileImage } from "./HostedFileImage";
 import {
   exportQrAsPdf,
   exportQrAsPng,
   exportQrAsSvg,
   renderQrToCanvas,
+  shareQrImage,
   type QrRenderConfig,
 } from "@/lib/qrEngine";
 import type { FileVisibility, HostedFileItem } from "@/types/hostedFiles";
@@ -67,19 +78,28 @@ interface UploadDesignSectionProps {
 }
 
 function SuccessQrPreview({ url, qrConfig }: { url: string; qrConfig: QrRenderConfig }) {
-  const ref = useRef<HTMLCanvasElement>(null);
+  const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
-    if (!ref.current) return;
-    renderQrToCanvas(ref.current, url, { ...qrConfig, size: 320 }, false).catch(() => {});
-  }, [url, qrConfig]);
+    if (!canvasEl) return;
+    const raf = requestAnimationFrame(() => {
+      renderQrToCanvas(canvasEl, url, { ...qrConfig, size: 320 }, false).catch(() => {});
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [url, qrConfig, canvasEl]);
 
   return (
     <div
       className="inline-flex rounded-2xl p-3.5"
       style={{ background: qrConfig.bgColor, boxShadow: "var(--shadow-glow)" }}
     >
-      <canvas ref={ref} className="block h-[184px] w-[184px] rounded-lg" />
+      <canvas
+        ref={setCanvasEl}
+        width={320}
+        height={320}
+        className="block h-[184px] w-[184px] rounded-lg"
+        style={{ imageRendering: "pixelated" }}
+      />
     </div>
   );
 }
@@ -91,11 +111,21 @@ export function UploadDesignSection({
 }: UploadDesignSectionProps) {
   const { maxUploadSizeMb, getIdToken } = useAuth();
   const inputRef = useRef<HTMLInputElement>(null);
+  const appendInputRef = useRef<HTMLInputElement>(null);
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
   const [dragging, setDragging] = useState(false);
   const [queue, setQueue] = useState<QueuedItem[]>([]);
   const [uploadedResults, setUploadedResults] = useState<HostedFileItem[]>([]);
   const [uploadingAny, setUploadingAny] = useState(false);
+
+  // Multi-file bundling controls (active when queue.length > 1)
+  const [bundleMode, setBundleMode] = useState<"single" | "separate">("single");
+  const [bundleTitle, setBundleTitle] = useState("");
+  const [bundleDescription, setBundleDescription] = useState("");
+  const [bundleVisibility, setBundleVisibility] = useState<FileVisibility>("public");
+  const [bundleProgress, setBundleProgress] = useState(0);
+  const [appendTargetId, setAppendTargetId] = useState<string | null>(null);
+  const [appendingId, setAppendingId] = useState<string | null>(null);
 
   const previewUrlsRef = useRef<Set<string>>(new Set());
 
@@ -139,7 +169,17 @@ export function UploadDesignSection({
     }
 
     if (incoming.length > 0) {
-      setQueue((prev) => [...prev, ...incoming]);
+      setQueue((prev) => {
+        const next = [...prev, ...incoming];
+        if (!bundleTitle && next.length > 0) {
+          setBundleTitle(
+            next.length > 1
+              ? `${deriveTitleFromFilename(next[0].file.name)} (+${next.length - 1})`
+              : deriveTitleFromFilename(next[0].file.name),
+          );
+        }
+        return next;
+      });
     }
     if (inputRef.current) inputRef.current.value = "";
   };
@@ -186,7 +226,7 @@ export function UploadDesignSection({
 
     try {
       const uploaded = await uploadDesignWithProgress({
-        file: item.file,
+        files: [item.file],
         title: item.title.trim() || deriveTitleFromFilename(item.file.name),
         description: item.description.trim(),
         visibility: item.visibility,
@@ -245,6 +285,74 @@ export function UploadDesignSection({
     }
   };
 
+  const uploadBundle = async (items: QueuedItem[], token: string) => {
+    const controller = new AbortController();
+    controllersRef.current.set("bundle", controller);
+    setBundleProgress(0);
+    setQueue((prev) =>
+      prev.map((q) => ({ ...q, status: "uploading", progress: 0, error: undefined })),
+    );
+
+    try {
+      const uploaded = await uploadDesignWithProgress({
+        files: items.map((i) => i.file),
+        title: bundleTitle.trim() || deriveTitleFromFilename(items[0].file.name),
+        description: bundleDescription.trim(),
+        visibility: bundleVisibility,
+        token,
+        signal: controller.signal,
+        onProgress: (percent) => {
+          setBundleProgress(percent);
+          setQueue((prev) => prev.map((q) => ({ ...q, progress: percent })));
+        },
+      });
+
+      controllersRef.current.delete("bundle");
+      items.forEach((i) => {
+        if (i.previewUrl) URL.revokeObjectURL(i.previewUrl);
+      });
+      setQueue([]);
+      setBundleTitle("");
+      setBundleDescription("");
+      setUploadedResults((prev) => [uploaded, ...prev]);
+      onUploaded(uploaded);
+
+      try {
+        await syncHostedFileToFirestore(uploaded);
+      } catch {
+        toast({
+          title: "Cloud sync warning",
+          description: "Files were hosted, but Firestore metadata sync did not complete.",
+          variant: "destructive",
+        });
+      }
+
+      toast({
+        title: "Multi-file host created",
+        description: `${uploaded.itemCount} files hosted together under "${uploaded.title}".`,
+      });
+    } catch (error: unknown) {
+      controllersRef.current.delete("bundle");
+      if (error instanceof DOMException && error.name === "AbortError") {
+        setQueue((prev) =>
+          prev.map((q) => ({ ...q, status: "cancelled", progress: 0, error: "Cancelled" })),
+        );
+        return;
+      }
+      const message = error instanceof Error ? error.message : "Upload failed.";
+      setQueue((prev) =>
+        prev.map((q) => ({ ...q, status: "error", error: message })),
+      );
+      toast({
+        title: "Upload failed",
+        description: message,
+        variant: "destructive",
+      });
+    } finally {
+      setBundleProgress(0);
+    }
+  };
+
   const handleUploadAll = async () => {
     const ready = queue.filter((q) => q.status !== "uploading");
     if (ready.length === 0) return;
@@ -261,11 +369,67 @@ export function UploadDesignSection({
 
     setUploadingAny(true);
     try {
-      for (const item of ready) {
-        await uploadSingleQueuedItem(item, token);
+      if (ready.length > 1 && bundleMode === "single") {
+        if (ready.length > 25) {
+          toast({
+            title: "Too many files for one host",
+            description: "A single File Host supports up to 25 files.",
+            variant: "destructive",
+          });
+          return;
+        }
+        await uploadBundle(ready, token);
+      } else {
+        for (const item of ready) {
+          await uploadSingleQueuedItem(item, token);
+        }
       }
     } finally {
       setUploadingAny(false);
+    }
+  };
+
+  const handleAppendFilesPicked = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || !appendTargetId) return;
+    const validFiles: File[] = [];
+    for (const f of Array.from(fileList)) {
+      const check = validateClientFile(f, maxUploadSizeMb);
+      if (!check.ok) {
+        toast({ title: "File rejected", description: check.error, variant: "destructive" });
+        continue;
+      }
+      validFiles.push(f);
+    }
+    if (appendInputRef.current) appendInputRef.current.value = "";
+    if (validFiles.length === 0) return;
+
+    const token = await getIdToken();
+    if (!token) return;
+
+    setAppendingId(appendTargetId);
+    try {
+      const updated = await addItemsToHostedFileWithProgress({
+        fileId: appendTargetId,
+        files: validFiles,
+        token,
+        onProgress: () => {},
+      });
+      await replaceHostedFileInFirestore(updated).catch(() => {});
+      setUploadedResults((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+      onUploaded(updated);
+      toast({
+        title: "Files added to host",
+        description: `${updated.title} now holds ${updated.itemCount} files under the same QR link.`,
+      });
+    } catch (e: unknown) {
+      toast({
+        title: "Failed to add files",
+        description: e instanceof Error ? e.message : "Could not add files.",
+        variant: "destructive",
+      });
+    } finally {
+      setAppendingId(null);
+      setAppendTargetId(null);
     }
   };
 
@@ -275,19 +439,41 @@ export function UploadDesignSection({
   };
 
   const shareHostedDesign = async (file: HostedFileItem) => {
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: file.title, url: file.hostedUrl });
-        return;
-      } catch {
-        // Fallback to clipboard copy
+    try {
+      const outcome = await shareQrImage({
+        text: file.hostedUrl,
+        config: qrConfig,
+        filename: `${file.fileExtension}-qr.png`,
+        title: `QR Code for ${file.title}`,
+      });
+      if (outcome === "shared") {
+        toast({ title: "QR code shared" });
+      } else if (outcome === "copied") {
+        toast({ title: "QR image copied", description: "Ready to paste and share." });
+      } else if (outcome === "downloaded") {
+        toast({
+          title: "QR image downloaded",
+          description: `Saved ${file.fileExtension}-qr.png for sharing.`,
+        });
       }
+    } catch {
+      toast({ title: "Could not share QR code", variant: "destructive" });
     }
-    await copyHostedUrl(file.hostedUrl);
   };
+
+  const isMultiBundle = queue.length > 1 && bundleMode === "single";
 
   return (
     <div className="space-y-6">
+      <input
+        ref={appendInputRef}
+        type="file"
+        multiple
+        accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.pdf,image/png,image/jpeg,image/webp,image/gif,image/svg+xml,application/pdf"
+        className="hidden"
+        onChange={(e) => handleAppendFilesPicked(e.target.files)}
+      />
+
       {/* Dropzone Card */}
       <Card className="border-border/60 bg-card/60 p-6 backdrop-blur md:p-8">
         <div className="space-y-5">
@@ -295,8 +481,8 @@ export function UploadDesignSection({
             <div>
               <h2 className="text-xl font-semibold">Upload Design</h2>
               <p className="mt-1 text-sm text-muted-foreground">
-                Host PNG, JPG, JPEG, WEBP, GIF, SVG, or PDF files up to {maxUploadSizeMb} MB each
-                and generate instant QR codes.
+                Host PNG, JPG, JPEG, WEBP, GIF, SVG, or PDF files (up to {maxUploadSizeMb} MB each)
+                individually or bundled together in one File Host.
               </p>
             </div>
             <Button
@@ -332,7 +518,8 @@ export function UploadDesignSection({
             <div className="space-y-1">
               <p className="text-sm font-medium">Drop your designs or PDFs here</p>
               <p className="text-xs text-muted-foreground">
-                PNG · JPG · WEBP · GIF · SVG · PDF · Multiple files supported · Max {maxUploadSizeMb} MB
+                PNG · JPG · WEBP · GIF · SVG · PDF · Select multiple files to bundle into one link ·
+                Max {maxUploadSizeMb} MB/file
               </p>
             </div>
             <input
@@ -352,7 +539,16 @@ export function UploadDesignSection({
                 <p className="text-sm font-medium">
                   Ready to upload ({queue.length} file{queue.length === 1 ? "" : "s"})
                 </p>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={uploadingAny}
+                    onClick={() => inputRef.current?.click()}
+                    className="gap-1.5"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add more
+                  </Button>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -362,6 +558,8 @@ export function UploadDesignSection({
                         if (q.previewUrl) URL.revokeObjectURL(q.previewUrl);
                       });
                       setQueue([]);
+                      setBundleTitle("");
+                      setBundleDescription("");
                     }}
                   >
                     Clear queue
@@ -376,10 +574,121 @@ export function UploadDesignSection({
                     ) : (
                       <CloudUpload className="h-4 w-4" />
                     )}
-                    {uploadingAny ? "Uploading…" : `Host ${queue.length} file${queue.length === 1 ? "" : "s"}`}
+                    {uploadingAny
+                      ? "Uploading…"
+                      : isMultiBundle
+                      ? `Host ${queue.length} files in 1 link`
+                      : `Host ${queue.length} file${queue.length === 1 ? "" : "s"}`}
                   </Button>
                 </div>
               </div>
+
+              {/* Bundle mode toggle when multiple files queued */}
+              {queue.length > 1 && (
+                <div className="rounded-xl border border-primary/30 bg-primary/5 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-sm font-medium">
+                      <Files className="h-4 w-4 text-primary" />
+                      <span>Multi-file hosting mode</span>
+                    </div>
+                    <div className="flex rounded-lg border border-border bg-background/70 p-1">
+                      <button
+                        type="button"
+                        disabled={uploadingAny}
+                        onClick={() => setBundleMode("single")}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                          bundleMode === "single"
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        One File Host (1 QR)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={uploadingAny}
+                        onClick={() => setBundleMode("separate")}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                          bundleMode === "separate"
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        Separate Hosts ({queue.length} QRs)
+                      </button>
+                    </div>
+                  </div>
+
+                  {isMultiBundle && (
+                    <div className="space-y-3 border-t border-border/50 pt-3">
+                      <div className="grid gap-3 sm:grid-cols-[1fr_170px]">
+                        <div className="space-y-1">
+                          <Label className="text-xs">File Host Title</Label>
+                          <Input
+                            value={bundleTitle}
+                            disabled={uploadingAny}
+                            onChange={(e) => setBundleTitle(e.target.value)}
+                            placeholder="e.g. Company Brochure & Price List"
+                            className="h-9"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-xs">Visibility</Label>
+                          <Select
+                            value={bundleVisibility}
+                            disabled={uploadingAny}
+                            onValueChange={(v) => setBundleVisibility(v as FileVisibility)}
+                          >
+                            <SelectTrigger className="h-9">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="public">
+                                <span className="flex items-center gap-1.5">
+                                  <Globe className="h-3.5 w-3.5" /> Public
+                                </span>
+                              </SelectItem>
+                              <SelectItem value="private">
+                                <span className="flex items-center gap-1.5">
+                                  <Lock className="h-3.5 w-3.5" /> Private
+                                </span>
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">Description (optional)</Label>
+                        <Textarea
+                          value={bundleDescription}
+                          disabled={uploadingAny}
+                          onChange={(e) => setBundleDescription(e.target.value)}
+                          placeholder="Optional notes shown on the hosted viewer page"
+                          className="min-h-[56px] text-xs"
+                        />
+                      </div>
+                      {uploadingAny && (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-muted-foreground">
+                              Uploading {queue.length} files into one host…
+                            </span>
+                            <span className="font-mono tabular-nums text-primary">
+                              {bundleProgress}%
+                            </span>
+                          </div>
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+                            <div
+                              className="h-full bg-primary transition-all"
+                              style={{ width: `${bundleProgress}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="space-y-3">
                 {queue.map((item) => (
@@ -389,11 +698,11 @@ export function UploadDesignSection({
                   >
                     <div className="flex flex-col gap-4 md:flex-row">
                       {/* Preview */}
-                      <div className="flex h-24 w-24 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border bg-muted/40">
+                      <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border bg-muted/40">
                         {item.isPdf ? (
                           <div className="flex flex-col items-center gap-1 text-muted-foreground">
-                            <FileText className="h-7 w-7 text-primary" />
-                            <span className="text-[11px] font-mono">PDF</span>
+                            <FileText className="h-6 w-6 text-primary" />
+                            <span className="text-[10px] font-mono">PDF</span>
                           </div>
                         ) : item.previewUrl ? (
                           <img
@@ -415,7 +724,7 @@ export function UploadDesignSection({
                               {(item.file.type || "detected").toUpperCase()}
                             </p>
                           </div>
-                          {item.status === "uploading" ? (
+                          {item.status === "uploading" && !isMultiBundle ? (
                             <Button
                               variant="outline"
                               size="sm"
@@ -428,6 +737,7 @@ export function UploadDesignSection({
                             <Button
                               variant="ghost"
                               size="sm"
+                              disabled={uploadingAny}
                               onClick={() => removeQueueItem(item.localId)}
                               className="h-7 gap-1 text-xs text-muted-foreground"
                             >
@@ -436,91 +746,97 @@ export function UploadDesignSection({
                           )}
                         </div>
 
-                        <div className="grid gap-3 sm:grid-cols-[1fr_160px]">
-                          <div className="space-y-1">
-                            <Label className="text-xs">Title</Label>
-                            <Input
-                              value={item.title}
-                              disabled={item.status === "uploading"}
-                              onChange={(e) =>
-                                setQueue((prev) =>
-                                  prev.map((q) =>
-                                    q.localId === item.localId ? { ...q, title: e.target.value } : q,
-                                  ),
-                                )
-                              }
-                              placeholder="Design title"
-                              className="h-9"
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <Label className="text-xs">Visibility</Label>
-                            <Select
-                              value={item.visibility}
-                              disabled={item.status === "uploading"}
-                              onValueChange={(v) =>
-                                setQueue((prev) =>
-                                  prev.map((q) =>
-                                    q.localId === item.localId
-                                      ? { ...q, visibility: v as FileVisibility }
-                                      : q,
-                                  ),
-                                )
-                              }
-                            >
-                              <SelectTrigger className="h-9">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="public">
-                                  <span className="flex items-center gap-1.5">
-                                    <Globe className="h-3.5 w-3.5" /> Public
-                                  </span>
-                                </SelectItem>
-                                <SelectItem value="private">
-                                  <span className="flex items-center gap-1.5">
-                                    <Lock className="h-3.5 w-3.5" /> Private
-                                  </span>
-                                </SelectItem>
-                              </SelectContent>
-                            </Select>
-                          </div>
-                        </div>
-
-                        <div className="space-y-1">
-                          <Label className="text-xs">Description (optional)</Label>
-                          <Textarea
-                            value={item.description}
-                            disabled={item.status === "uploading"}
-                            onChange={(e) =>
-                              setQueue((prev) =>
-                                prev.map((q) =>
-                                  q.localId === item.localId
-                                    ? { ...q, description: e.target.value }
-                                    : q,
-                                ),
-                              )
-                            }
-                            placeholder="Optional notes shown on the viewer page"
-                            className="min-h-[60px] text-xs"
-                          />
-                        </div>
-
-                        {item.status === "uploading" && (
-                          <div className="space-y-1.5">
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="text-muted-foreground">Uploading to cloud…</span>
-                              <span className="font-mono tabular-nums text-primary">
-                                {item.progress}%
-                              </span>
+                        {!isMultiBundle && (
+                          <>
+                            <div className="grid gap-3 sm:grid-cols-[1fr_160px]">
+                              <div className="space-y-1">
+                                <Label className="text-xs">Title</Label>
+                                <Input
+                                  value={item.title}
+                                  disabled={item.status === "uploading"}
+                                  onChange={(e) =>
+                                    setQueue((prev) =>
+                                      prev.map((q) =>
+                                        q.localId === item.localId
+                                          ? { ...q, title: e.target.value }
+                                          : q,
+                                      ),
+                                    )
+                                  }
+                                  placeholder="Design title"
+                                  className="h-9"
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <Label className="text-xs">Visibility</Label>
+                                <Select
+                                  value={item.visibility}
+                                  disabled={item.status === "uploading"}
+                                  onValueChange={(v) =>
+                                    setQueue((prev) =>
+                                      prev.map((q) =>
+                                        q.localId === item.localId
+                                          ? { ...q, visibility: v as FileVisibility }
+                                          : q,
+                                      ),
+                                    )
+                                  }
+                                >
+                                  <SelectTrigger className="h-9">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="public">
+                                      <span className="flex items-center gap-1.5">
+                                        <Globe className="h-3.5 w-3.5" /> Public
+                                      </span>
+                                    </SelectItem>
+                                    <SelectItem value="private">
+                                      <span className="flex items-center gap-1.5">
+                                        <Lock className="h-3.5 w-3.5" /> Private
+                                      </span>
+                                    </SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
                             </div>
-                            <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
-                              <div
-                                className="h-full bg-primary transition-all"
-                                style={{ width: `${item.progress}%` }}
+
+                            <div className="space-y-1">
+                              <Label className="text-xs">Description (optional)</Label>
+                              <Textarea
+                                value={item.description}
+                                disabled={item.status === "uploading"}
+                                onChange={(e) =>
+                                  setQueue((prev) =>
+                                    prev.map((q) =>
+                                      q.localId === item.localId
+                                        ? { ...q, description: e.target.value }
+                                        : q,
+                                    ),
+                                  )
+                                }
+                                placeholder="Optional notes shown on the viewer page"
+                                className="min-h-[60px] text-xs"
                               />
                             </div>
-                          </div>
+
+                            {item.status === "uploading" && (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between text-xs">
+                                  <span className="text-muted-foreground">Uploading to cloud…</span>
+                                  <span className="font-mono tabular-nums text-primary">
+                                    {item.progress}%
+                                  </span>
+                                </div>
+                                <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+                                  <div
+                                    className="h-full bg-primary transition-all"
+                                    style={{ width: `${item.progress}%` }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </>
                         )}
 
                         {item.error && (
@@ -543,7 +859,7 @@ export function UploadDesignSection({
             <div className="flex items-center gap-2">
               <CheckCircle2 className="h-5 w-5 text-primary" />
               <h3 className="text-lg font-semibold">
-                Hosted & Ready ({uploadedResults.length})
+                Hosted &amp; Ready ({uploadedResults.length})
               </h3>
             </div>
             <Button
@@ -558,6 +874,7 @@ export function UploadDesignSection({
 
           {uploadedResults.map((file) => {
             const isPdf = file.mimeType === "application/pdf";
+            const fileCount = file.itemCount || file.items?.length || 1;
             return (
               <Card
                 key={file.id}
@@ -566,7 +883,7 @@ export function UploadDesignSection({
                 <div className="grid gap-6 lg:grid-cols-[1.2fr_auto] lg:items-center">
                   <div className="space-y-4 min-w-0">
                     <div className="flex items-start gap-4">
-                      <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border bg-background/60">
+                      <div className="relative flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border bg-background/60">
                         {isPdf ? (
                           <div className="flex flex-col items-center gap-1">
                             <FileText className="h-8 w-8 text-primary" />
@@ -577,15 +894,23 @@ export function UploadDesignSection({
                         ) : (
                           <HostedFileImage
                             file={file}
+                            item={file.items?.[0]}
                             className="h-full w-full object-cover"
                           />
+                        )}
+                        {fileCount > 1 && (
+                          <span className="absolute bottom-1 right-1 rounded bg-background/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-primary">
+                            {fileCount} files
+                          </span>
                         )}
                       </div>
                       <div className="min-w-0 flex-1 space-y-1">
                         <h4 className="truncate text-lg font-semibold">{file.title}</h4>
                         <p className="truncate font-mono text-xs text-muted-foreground">
-                          {file.originalFilename} · {formatBytes(file.fileSize)} ·{" "}
-                          {file.fileExtension.toUpperCase()} ·{" "}
+                          {fileCount > 1
+                            ? `${fileCount} files bundled`
+                            : file.originalFilename}{" "}
+                          · {formatBytes(file.fileSize)} ·{" "}
                           {file.visibility === "public" ? "Public" : "Private"}
                         </p>
                         <div className="flex items-center gap-2 pt-1">
@@ -595,6 +920,24 @@ export function UploadDesignSection({
                         </div>
                       </div>
                     </div>
+
+                    {fileCount > 1 && file.items && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {file.items.map((att) => (
+                          <span
+                            key={att.itemId}
+                            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/50 px-2 py-1 font-mono text-[11px] text-muted-foreground"
+                          >
+                            {att.mimeType === "application/pdf" ? (
+                              <FileText className="h-3 w-3 text-primary" />
+                            ) : (
+                              <ImageIcon className="h-3 w-3 text-primary" />
+                            )}
+                            <span className="max-w-[160px] truncate">{att.originalFilename}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
 
                     <div className="flex flex-wrap gap-2">
                       <Button
@@ -657,15 +1000,38 @@ export function UploadDesignSection({
                         size="sm"
                         variant="outline"
                         className="gap-1.5"
+                        disabled={appendingId === file.id}
+                        onClick={() => {
+                          setAppendTargetId(file.id);
+                          appendInputRef.current?.click();
+                        }}
+                      >
+                        {appendingId === file.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FilePlus2 className="h-3.5 w-3.5" />
+                        )}
+                        Add Files to Host
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="gap-1.5"
                         onClick={async () => {
                           try {
-                            await downloadHostedOriginal(file, await getIdToken());
+                            const tok = await getIdToken();
+                            if (fileCount > 1) {
+                              await downloadHostedBundleZip(file, tok);
+                            } else {
+                              await downloadHostedOriginal(file, tok);
+                            }
                           } catch {
                             toast({ title: "Download failed", variant: "destructive" });
                           }
                         }}
                       >
-                        <Download className="h-3.5 w-3.5" /> Download Original
+                        <Download className="h-3.5 w-3.5" />{" "}
+                        {fileCount > 1 ? "Download All (.zip)" : "Download Original"}
                       </Button>
                       <Button
                         size="sm"
@@ -689,7 +1055,7 @@ export function UploadDesignSection({
                   <div className="flex flex-col items-center gap-2">
                     <SuccessQrPreview url={file.hostedUrl} qrConfig={qrConfig} />
                     <span className="text-xs text-muted-foreground">
-                      Scannable QR · points to hosted design
+                      Scannable QR · points to hosted {fileCount > 1 ? `bundle (${fileCount})` : "design"}
                     </span>
                   </div>
                 </div>

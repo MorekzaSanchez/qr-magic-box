@@ -37,9 +37,12 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FilePlus2,
   FileText,
+  Files,
   FolderOpen,
   Globe,
+  ImageIcon,
   Loader2,
   Lock,
   Pencil,
@@ -48,13 +51,17 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { formatBytes, validateClientFile } from "@/lib/fileValidation";
 import {
+  addItemsToHostedFileWithProgress,
+  downloadHostedBundleZip,
   downloadHostedOriginal,
   fetchHostedFiles,
   removeHostedFile,
+  removeHostedFileItemApi,
   replaceDesignWithProgress,
   updateHostedFileDetails,
 } from "@/lib/hostedFilesApi";
@@ -115,9 +122,15 @@ export function MyHostedFilesSection({
   const [editDescription, setEditDescription] = useState("");
   const [editVisibility, setEditVisibility] = useState<FileVisibility>("public");
   const [editSaving, setEditSaving] = useState(false);
+  const [removingItemId, setRemovingItemId] = useState<string | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<HostedFileItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Add files to existing host
+  const addItemsInputRef = useRef<HTMLInputElement>(null);
+  const [addItemsTargetId, setAddItemsTargetId] = useState<string | null>(null);
+  const [addingItemsId, setAddingItemsId] = useState<string | null>(null);
 
   // Dynamic File Replacement state
   const replaceInputRef = useRef<HTMLInputElement>(null);
@@ -198,6 +211,79 @@ export function MyHostedFilesSection({
       });
     } finally {
       setEditSaving(false);
+    }
+  };
+
+  const triggerAddItemsPicker = (fileId: string) => {
+    setAddItemsTargetId(fileId);
+    if (addItemsInputRef.current) {
+      addItemsInputRef.current.value = "";
+      addItemsInputRef.current.click();
+    }
+  };
+
+  const onAddItemsPicked = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || !addItemsTargetId) return;
+    const validFiles: File[] = [];
+    for (const f of Array.from(fileList)) {
+      const check = validateClientFile(f, maxUploadSizeMb);
+      if (!check.ok) {
+        toast({ title: "File rejected", description: check.error, variant: "destructive" });
+        continue;
+      }
+      validFiles.push(f);
+    }
+    if (addItemsInputRef.current) addItemsInputRef.current.value = "";
+    if (validFiles.length === 0) return;
+
+    const token = await getIdToken();
+    if (!token) return;
+
+    setAddingItemsId(addItemsTargetId);
+    try {
+      const updated = await addItemsToHostedFileWithProgress({
+        fileId: addItemsTargetId,
+        files: validFiles,
+        token,
+        onProgress: () => {},
+      });
+      await replaceHostedFileInFirestore(updated).catch(() => {});
+      setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+      if (editFile?.id === updated.id) setEditFile(updated);
+      toast({
+        title: "Files added",
+        description: `${updated.title} now has ${updated.itemCount} files under the same QR link.`,
+      });
+    } catch (e: unknown) {
+      toast({
+        title: "Could not add files",
+        description: e instanceof Error ? e.message : "Failed to add files.",
+        variant: "destructive",
+      });
+    } finally {
+      setAddingItemsId(null);
+      setAddItemsTargetId(null);
+    }
+  };
+
+  const handleRemoveBundleItem = async (hostId: string, itemId: string) => {
+    const token = await getIdToken();
+    if (!token) return;
+    setRemovingItemId(itemId);
+    try {
+      const updated = await removeHostedFileItemApi(token, hostId, itemId);
+      await replaceHostedFileInFirestore(updated).catch(() => {});
+      setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+      if (editFile?.id === updated.id) setEditFile(updated);
+      toast({ title: "File removed from host", description: `${updated.itemCount} file(s) remaining.` });
+    } catch (e: unknown) {
+      toast({
+        title: "Could not remove file",
+        description: e instanceof Error ? e.message : "Failed to remove attachment.",
+        variant: "destructive",
+      });
+    } finally {
+      setRemovingItemId(null);
     }
   };
 
@@ -290,6 +376,14 @@ export function MyHostedFilesSection({
         className="hidden"
         onChange={(e) => onReplaceFilePicked(e.target.files?.[0] ?? null)}
       />
+      <input
+        ref={addItemsInputRef}
+        type="file"
+        multiple
+        accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.pdf,image/png,image/jpeg,image/webp,image/gif,image/svg+xml,application/pdf"
+        className="hidden"
+        onChange={(e) => onAddItemsPicked(e.target.files)}
+      />
 
       {/* Search, Filters & Sort bar */}
       <Card className="border-border/60 bg-card/60 p-4 backdrop-blur md:p-5">
@@ -348,7 +442,7 @@ export function MyHostedFilesSection({
               ))}
             </div>
             <span className="text-xs text-muted-foreground tabular-nums">
-              {total} file{total === 1 ? "" : "s"}
+              {total} host{total === 1 ? "" : "s"}
             </span>
           </div>
         </div>
@@ -387,7 +481,7 @@ export function MyHostedFilesSection({
           <p className="mx-auto mt-1 max-w-md text-sm text-muted-foreground">
             {debouncedSearch || filter !== "all"
               ? "Try clearing your search or switching filters."
-              : "Upload an image or PDF design to get a permanent shareable link and customizable QR code."}
+              : "Upload an image or PDF design (or multiple files together) to get a permanent shareable link and customizable QR code."}
           </p>
           <Button onClick={onRequestUploadTab} className="mt-5 gap-2">
             <Upload className="h-4 w-4" /> Upload Design
@@ -398,6 +492,7 @@ export function MyHostedFilesSection({
           <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {items.map((file) => {
               const isPdf = file.mimeType === "application/pdf";
+              const fileCount = file.itemCount || file.items?.length || 1;
               return (
                 <Card
                   key={file.id}
@@ -418,8 +513,14 @@ export function MyHostedFilesSection({
                     ) : (
                       <HostedFileImage
                         file={file}
+                        item={file.items?.[0]}
                         className="h-full w-full object-contain p-2 transition-transform duration-200 group-hover:scale-[1.02]"
                       />
+                    )}
+                    {fileCount > 1 && (
+                      <span className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md border border-primary/40 bg-background/90 px-2 py-0.5 font-mono text-[11px] font-medium text-primary shadow-sm">
+                        <Files className="h-3 w-3" /> {fileCount} files
+                      </span>
                     )}
                   </a>
 
@@ -443,11 +544,13 @@ export function MyHostedFilesSection({
                       </div>
 
                       <p className="truncate font-mono text-xs text-muted-foreground">
-                        {file.originalFilename}
+                        {fileCount > 1
+                          ? `${file.originalFilename} (+${fileCount - 1} more)`
+                          : file.originalFilename}
                       </p>
 
                       <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
-                        <span>{file.fileExtension.toUpperCase()}</span>
+                        <span>{fileCount > 1 ? `${fileCount} FILES` : file.fileExtension.toUpperCase()}</span>
                         <span aria-hidden="true">·</span>
                         <span>{formatBytes(file.fileSize)}</span>
                         <span aria-hidden="true">·</span>
@@ -488,13 +591,32 @@ export function MyHostedFilesSection({
                         className="gap-1.5"
                         onClick={async () => {
                           try {
-                            await downloadHostedOriginal(file, await getIdToken());
+                            const tok = await getIdToken();
+                            if (fileCount > 1) {
+                              await downloadHostedBundleZip(file, tok);
+                            } else {
+                              await downloadHostedOriginal(file, tok);
+                            }
                           } catch {
                             toast({ title: "Download failed", variant: "destructive" });
                           }
                         }}
                       >
-                        <Download className="h-3.5 w-3.5" /> Download
+                        <Download className="h-3.5 w-3.5" /> {fileCount > 1 ? "ZIP" : "Download"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="gap-1.5"
+                        disabled={addingItemsId === file.id}
+                        onClick={() => triggerAddItemsPicker(file.id)}
+                      >
+                        {addingItemsId === file.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FilePlus2 className="h-3.5 w-3.5" />
+                        )}
+                        Add Files
                       </Button>
                       <Button size="sm" variant="ghost" className="gap-1.5" onClick={() => openEdit(file)}>
                         <Pencil className="h-3.5 w-3.5" /> Edit
@@ -510,10 +632,10 @@ export function MyHostedFilesSection({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="col-span-2 gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                        className="gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
                         onClick={() => setDeleteTarget(file)}
                       >
-                        <Trash2 className="h-3.5 w-3.5" /> Delete file
+                        <Trash2 className="h-3.5 w-3.5" /> Delete
                       </Button>
                     </div>
                   </div>
@@ -561,13 +683,13 @@ export function MyHostedFilesSection({
         onCustomizeQr={onCustomizeQr}
       />
 
-      {/* Edit Metadata Dialog */}
+      {/* Edit Metadata & Manage Host Files Dialog */}
       <Dialog open={!!editFile} onOpenChange={(open) => !open && setEditFile(null)}>
-        <DialogContent>
+        <DialogContent className="w-[calc(100vw-2rem)] max-w-lg max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Edit file details</DialogTitle>
+            <DialogTitle>Edit File Host</DialogTitle>
             <DialogDescription>
-              Updating metadata preserves your hosted URL and printed QR codes.
+              Update metadata or add/remove files without changing your hosted URL or printed QR codes.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
@@ -603,6 +725,68 @@ export function MyHostedFilesSection({
                 </SelectContent>
               </Select>
             </div>
+
+            {editFile && (
+              <div className="space-y-2 rounded-lg border border-border/70 bg-background/50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="text-xs font-medium">
+                    Files in this host ({editFile.items?.length || 1})
+                  </Label>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 gap-1 text-xs"
+                    disabled={addingItemsId === editFile.id}
+                    onClick={() => triggerAddItemsPicker(editFile.id)}
+                  >
+                    {addingItemsId === editFile.id ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <FilePlus2 className="h-3 w-3" />
+                    )}
+                    Add Files
+                  </Button>
+                </div>
+                <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                  {(editFile.items || []).map((att) => (
+                    <div
+                      key={att.itemId}
+                      className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-card/70 px-2.5 py-1.5 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {att.mimeType === "application/pdf" ? (
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        ) : (
+                          <ImageIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        )}
+                        <span className="truncate font-mono">{att.originalFilename}</span>
+                        <span className="shrink-0 text-muted-foreground tabular-nums">
+                          {formatBytes(att.fileSize)}
+                        </span>
+                      </div>
+                      {(editFile.items?.length ?? 1) > 1 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={removingItemId === att.itemId}
+                          onClick={() => handleRemoveBundleItem(editFile.id, att.itemId)}
+                          className="h-6 w-6 p-0 text-muted-foreground hover:text-destructive"
+                          aria-label={`Remove ${att.originalFilename}`}
+                        >
+                          {removingItemId === att.itemId ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <X className="h-3.5 w-3.5" />
+                          )}
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setEditFile(null)}>
@@ -628,7 +812,7 @@ export function MyHostedFilesSection({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Replace hosted design?</AlertDialogTitle>
+            <AlertDialogTitle>Replace primary hosted design?</AlertDialogTitle>
             <AlertDialogDescription>
               You are replacing <strong>{replaceTarget?.originalFilename}</strong> with{" "}
               <strong>{pendingReplaceFile?.name}</strong> (

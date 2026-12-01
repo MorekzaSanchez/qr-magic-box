@@ -2,17 +2,27 @@ import { useEffect, useState } from "react";
 import { ImageIcon } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { getHostedContentUrl } from "@/lib/hostedFilesApi";
-import type { HostedFileItem } from "@/types/hostedFiles";
+import type { HostedFileAttachment, HostedFileItem } from "@/types/hostedFiles";
 
 interface HostedFileImageProps {
   file: HostedFileItem;
+  item?: HostedFileAttachment;
   className?: string;
 }
 
-export function HostedFileImage({ file, className = "h-full w-full object-cover" }: HostedFileImageProps) {
+export function HostedFileImage({
+  file,
+  item,
+  className = "h-full w-full object-cover",
+}: HostedFileImageProps) {
   const { getIdToken } = useAuth();
+  const targetItemId = item?.itemId;
+  const targetAlt = item?.originalFilename || file.title;
+
   const [src, setSrc] = useState<string>(() =>
-    file.visibility === "public" ? getHostedContentUrl(file.id, file.version) : "",
+    file.visibility === "public"
+      ? getHostedContentUrl(file.id, file.version, false, targetItemId)
+      : "",
   );
   const [failed, setFailed] = useState(false);
 
@@ -21,7 +31,7 @@ export function HostedFileImage({ file, className = "h-full w-full object-cover"
     let objectUrl: string | null = null;
     setFailed(false);
 
-    const contentUrl = getHostedContentUrl(file.id, file.version);
+    const contentUrl = getHostedContentUrl(file.id, file.version, false, targetItemId);
     if (file.visibility === "public") {
       setSrc(contentUrl);
       return;
@@ -53,7 +63,7 @@ export function HostedFileImage({ file, className = "h-full w-full object-cover"
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [file.id, file.version, file.visibility, getIdToken]);
+  }, [file.id, file.version, file.visibility, targetItemId, getIdToken]);
 
   if (failed || !src) {
     return (
@@ -66,7 +76,7 @@ export function HostedFileImage({ file, className = "h-full w-full object-cover"
   return (
     <img
       src={src}
-      alt={file.title}
+      alt={targetAlt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={className}
